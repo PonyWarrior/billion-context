@@ -31,7 +31,7 @@
  */
 
 import { log as loggerLog } from "../logger.js";
-import { planIngest, planIngestDelta, planIngestReanchor, loadLegacyView, LegacyViewBuilder, appendBlockContents, mergeOrphanBlockContents, completeBlockContents, type LegacySessionLike } from "./ingest.ts";
+import { planIngest, planIngestDelta, planIngestReanchor, loadLegacyView, LegacyViewBuilder, appendBlockContents, mergeOrphanBlockContents, completeBlockContents, canonicalSystemRaw, type LegacySessionLike } from "./ingest.ts";
 import type { CcrLedgerRow } from "./slim.ts";
 import { identityOfStoredContent, splitMediaContent } from "./identity.js";
 import { rebuildEgressKstateOverlay, type EgressBlockSnapshot } from "./egress-block.ts";
@@ -2173,7 +2173,9 @@ function missingSlot(): DriftSlotFingerprint {
  *  media-bearing row sampled, so a real content edit still changes the digest.
  */
 function messageSignature(value: unknown): { digest: string; slot: DriftSlotFingerprint } {
-    const json = JSON.stringify(canonicalize(value)) ?? "null";
+    // Both legs in the stored system-message form (see canonicalSystemRaw).
+    const v = value && typeof value === "object" ? canonicalSystemRaw(value as CoreMessage) : value;
+    const json = JSON.stringify(canonicalize(v)) ?? "null";
     const normalized = splitMediaContent(json).content;
     const digest = sha256(normalized);
     const message = value as { id?: unknown; role?: unknown } | null;

@@ -490,6 +490,32 @@ test("watermark: every duplicate-identity tail shape falls back to full — corp
     }
 });
 
+test("watermark: a system message whose host cache mark moved off it still rides the delta", () => {
+    const dir = tmpdir("bili-wm-sys-mark-");
+    try {
+        const { shadow, store } = openShadow(dir);
+        try {
+            const text = "The user sent a new message while you were working";
+            const sys = (raw: unknown) => ({ id: "h_sys", role: "system", contentType: "text", text, rawAnthropicMessage: raw }) as CoreMessage;
+            const marked = sys({ role: "system", content: [{ type: "text", text, cache_control: { type: "ephemeral", ttl: "1h" } }] });
+            const plain = sys({ role: "system", content: text });
+            // Production shape: the raw tail rides as rawTail (persist.ts save path).
+            const first = [msg(0), msg(1), marked];
+            shadow.record(mkLegacy("wm-sys", first), { lastMessages: first });
+            const before = stats(shadow).deltaIngests;
+            const second = [msg(0), msg(1), plain, msg(4)];
+            shadow.record(mkLegacy("wm-sys", second), { lastMessages: second });
+            assert.equal(stats(shadow).deltaIngests - before, 1, "the mark-only change must not force a full ingest");
+            assertDeltaMatchesFull(store, mkLegacy("wm-sys", second));
+        } finally {
+            shadow.close();
+            store.close();
+        }
+    } finally {
+        rmBestEffort(dir);
+    }
+});
+
 test("planner contract (#4182): duplicate-identity tail plans diverge BY DESIGN; the store guard compensates", () => {
     const A = msg(0);
     const B = msg(1);

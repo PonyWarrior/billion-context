@@ -163,10 +163,27 @@ export function toLegacyLike(s: {
  *  ts is appended last by its producers (stamper node, row hydration), so
  *  deleting it restores the pre-feature key order exactly. */
 function serializeForStore(m: CoreMessage): string {
+    m = canonicalSystemRaw(m);
     if (m.ts === undefined) return stringifyForStore(m);
     const copy = { ...m };
     delete copy.ts;
     return stringifyForStore(copy);
+}
+
+/** A mid-turn system message arrives as `[{type:"text",text,cache_control}]`
+ *  while it is the request's last message, then as plain `content: "<text>"`
+ *  on every later request (the host moves its cache mark). Same id, different
+ *  bytes: the delta boundary probe refused and each such turn paid a full
+ *  ingest. Store the single-text-block shape in its plain-string form — the
+ *  form the full path ends up writing anyway. */
+export function canonicalSystemRaw(m: CoreMessage): CoreMessage {
+    if (m.role !== "system") return m;
+    const raw = (m as { rawAnthropicMessage?: { content?: unknown } }).rawAnthropicMessage;
+    if (!raw || !Array.isArray(raw.content) || raw.content.length !== 1) return m;
+    const b = raw.content[0] as Record<string, unknown> | null;
+    if (!b || b.type !== "text" || typeof b.text !== "string") return m;
+    if (Object.keys(b).some((k) => k !== "type" && k !== "text" && k !== "cache_control")) return m;
+    return { ...m, rawAnthropicMessage: { ...raw, content: b.text } } as CoreMessage;
 }
 
 /** #5627: V8's serializer recurses into arbitrarily nested data, so a

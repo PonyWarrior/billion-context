@@ -934,6 +934,13 @@ export class UnifiedStore {
                 }
                 db.exec(pragma);
             }
+            // Per-save session rows carry multi-MB overflow (metadata_json), so
+            // nearly every COMMIT crossed the 1000-page autocheckpoint and paid a
+            // checkpoint + fsync inline (~0.5 s/turn on Windows). maybeCheckpointWal
+            // (every WAL_CHECKPOINT_EVERY_INGESTS) does the reclamation instead.
+            // An explicit journal cap keeps autocheckpoint: the operator asked
+            // for the WAL to be truncated back at each completed checkpoint.
+            if (limit <= 0) db.exec("PRAGMA wal_autocheckpoint = 0");
             migrateSchema(db, {
                 // egress-mode table creation gate (KDD #25, discussions/7735):
                 // an eg-mode fresh database gets only the core trio plus the

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { hammingHex, sketchForCanonical } from "./affinity-simhash.js";
 import { MAX_TURN_FRAGS, neutralTurnCanonical, neutralTurns, type NeutralTurn } from "./affinity-neutral.js";
 import { USER_IMAGE_PLACEHOLDER, normalizeMessageText } from "./fold-reconcile.js";
+import { ContentMemo } from "./content-memo.js";
 
 /**
  * Anonymous prefix-affinity session resolution (#309, replaces the #286
@@ -377,6 +378,7 @@ export function rawChainFingerprint(messages: unknown[]): { depth: number; tailH
  *  scans longer than itself. Only the anonymous adoption rung needs them, and
  *  only within SKETCH_MAX_DEPTH positions (alignment can never read beyond
  *  the stored side's cap). */
+const fingerprintMemo = new ContentMemo<{ len: number; h: string; next: string }>();
 function neutralFingerprints(turns: NeutralTurn[], sketchCap = 0): { hashes: string[]; itemHashes: string[]; sketches: string[]; userFlags: boolean[] } {
     const hashes: string[] = [];
     const itemHashes: string[] = [];
@@ -385,13 +387,19 @@ function neutralFingerprints(turns: NeutralTurn[], sketchCap = 0): { hashes: str
     let prev = "v2";
     let bytes = 0;
     for (const turn of turns) {
-        const canonical = neutralTurnCanonical(turn);
-        bytes += canonical.length;
-        const h = sha256(`v2i\u0000${canonical}`);
-        prev = sha256(`${prev}\u0000${canonical}`);
+        const step = (canonical: string) => ({ len: canonical.length, h: sha256(`v2i\u0000${canonical}`), next: sha256(`${prev}\u0000${canonical}`) });
+        // Memoized per (chain position hash, turn content): the whole history is
+        // re-fingerprinted on every request. Text turns key on the raw text so the
+        // canonical JSON is not even built on a hit (prev is hex/"v2": no "\0").
+        const r = turn.calls === undefined
+            ? fingerprintMemo.get(`t${prev}\u0000${turn.kind}`, turn.text ?? "", () => step(neutralTurnCanonical(turn)))
+            : (() => { const c = neutralTurnCanonical(turn); return fingerprintMemo.get(`c${prev}`, c, () => step(c)); })();
+        bytes += r.len;
+        const h = r.h;
+        prev = r.next;
         hashes.push(prev);
         itemHashes.push(h);
-        if (sketches.length < sketchCap) sketches.push(sketchForCanonical(canonical, h));
+        if (sketches.length < sketchCap) sketches.push(sketchForCanonical(neutralTurnCanonical(turn), h));
         userFlags.push(turn.kind === "user");
     }
     return { hashes: bytes >= MIN_CANONICAL_BYTES ? hashes : [], itemHashes, sketches, userFlags };

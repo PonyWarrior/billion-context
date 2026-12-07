@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { USER_IMAGE_PLACEHOLDER } from "./fold-reconcile.js";
+import { ContentMemo } from "./content-memo.js";
 
 /**
  * #2791: wire-neutral affinity projection.
@@ -88,8 +89,11 @@ export const MAX_TURN_FRAGS = 64;
  *  the same text). Deterministic per message, independent of neighbors —
  *  that is the whole point (#2807). */
 function fragmentHash(kind: string, text: string, calls: string[]): string {
-    return createHash("sha256").update(`v2f\u0000${canon({ calls, kind, text })}`).digest("hex");
+    // Memoized by exact content: the whole history is re-projected per request.
+    return fragmentMemo.get(JSON.stringify([kind, calls]), text, () =>
+        createHash("sha256").update(`v2f\u0000${canon({ calls, kind, text })}`).digest("hex"));
 }
+const fragmentMemo = new ContentMemo<string>();
 
 /** dsh-llm-pi-ai injects this notice into the transcript when the user
  *  switches model mid-session ("[model changed: assistant turns above this

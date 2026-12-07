@@ -818,6 +818,32 @@ function summaryFromRow(row: import("../storage/store.js").WebSummaryRow): WebSe
     return s;
 }
 
+/** Overview polls re-parsed every session's metadata_json (MBs each, ~400 rows)
+ *  per poll. Cache the derived summary per NON-live session, keyed by every row
+ *  field except metadata_json (stood in by its length — same convention as the
+ *  disk index's mtime+size) plus the live-resolved price, which summaryOf reads.
+ *  shortcut: a same-length metadata rewrite with identical updated_at/stats would
+ *  serve a stale row until its next change; live sessions are never cached. */
+const rowSummaryCache = new Map<string, { key: string; price: string; summary: WebSessionSummary }>();
+
+function rowCacheKey(row: import("../storage/store.js").WebSummaryRow): string {
+    return JSON.stringify([row.updatedAt, row.statsJson, row.metadataJson.length, row.title, row.hostTitle, row.label, row.protocol, row.origin, row.status, row.blocks, row.firstTopic, row.firstSummary, row.activeCompressedTokens, row.egressRecords]);
+}
+
+function summaryPriceKey(s: WebSessionSummary): string {
+    const p = livePriceForModel(s.model, s.upstreamOrigin);
+    return JSON.stringify(p ?? null);
+}
+
+function cachedSummaryFromRow(row: import("../storage/store.js").WebSummaryRow): WebSessionSummary {
+    const key = rowCacheKey(row);
+    const hit = rowSummaryCache.get(row.sessionId);
+    if (hit && hit.key === key && hit.price === summaryPriceKey(hit.summary)) return hit.summary;
+    const summary = summaryFromRow(row);
+    rowSummaryCache.set(row.sessionId, { key, price: summaryPriceKey(summary), summary });
+    return summary;
+}
+
 function hitPct(input: number, cached: number): number | null {
     return input > 0 ? Math.round((cached / input) * 100) : null;
 }
@@ -1082,7 +1108,19 @@ async function mergedSummaries(): Promise<WebSessionSummary[]> {
     if (getStore().webSummaryBaseline() === "authoritative") {
         const rows = getStore().unifiedWebSummaries();
         if (rows !== null) {
-            for (const r of rows) out.set(r.sessionId, summaryFromRow(r));
+            const liveIds = new Set(listSessions().map((s) => s.id));
+            const seen = new Set<string>();
+            for (const r of rows) {
+                seen.add(r.sessionId);
+                // Live sessions are overwritten below: keep the slot (sort tie order) but skip the parse, and drop any cached row summary.
+                if (liveIds.has(r.sessionId)) {
+                    rowSummaryCache.delete(r.sessionId);
+                    out.set(r.sessionId, null as unknown as WebSessionSummary);
+                    continue;
+                }
+                out.set(r.sessionId, cachedSummaryFromRow(r));
+            }
+            for (const id of rowSummaryCache.keys()) if (!seen.has(id)) rowSummaryCache.delete(id);
             fromRows = true;
         }
     }

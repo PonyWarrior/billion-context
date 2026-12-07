@@ -2060,7 +2060,8 @@ export class UnifiedStore {
             // #4608 CASE guard honest (unknown < 0 → preserve stored bounds).
             let egressOn = false;
             try {
-                egressOn = (JSON.parse(s.metadataJson) as Record<string, unknown>)["egressAuthority"] === true;
+                // perf: skip parsing multi-MB metadata when the key cannot be present (~9 ms/save at 3.4 MB)
+                egressOn = s.metadataJson.includes('"egressAuthority"') && (JSON.parse(s.metadataJson) as Record<string, unknown>)["egressAuthority"] === true;
             } catch { /* metadataJson parse failure → not egress-on */ }
             // Steady-state detection — every incoming block is the
             // stored row, byte for byte. Then nothing below can produce a

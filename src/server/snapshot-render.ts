@@ -589,8 +589,16 @@ export function classifyShadowForTest(x: ShadowClassifyInput): ShadowClassify {
         if (s === undefined) sigMemo.set(m, (s = identitySig(m)));
         return s;
     };
-    const digest = (msgs: BiliMessage[]): string =>
-        createHash("sha256").update(msgs.map((m) => `${m.id}\u0000${sigOf(m)}`).join("\u0001")).digest("hex").slice(0, 16);
+    // perf: streamed per piece, same bytes as hashing `${id}\0${sig}` joined by \1 (no 25 MB join string)
+    const digest = (msgs: BiliMessage[]): string => {
+        const h = createHash("sha256");
+        msgs.forEach((m, i) => {
+            if (i > 0) h.update("\u0001");
+            h.update(`${m.id}\u0000`);
+            h.update(sigOf(m));
+        });
+        return h.digest("hex").slice(0, 16);
+    };
     const isAnchor = (m: BiliMessage): boolean => typeof m.id === "string" && m.id.startsWith("acp_summary_");
     const viewIds = new Set<string>();
     const viewSigCount = new Map<string, number>();

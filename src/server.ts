@@ -5302,10 +5302,11 @@ export function readBody(req: http.IncomingMessage): Promise<Buffer> {
             cleanup();
             reject(error);
         };
+        // perf: once per request, not per chunk (each call re-reads the config file; ~400 chunks on a 25 MB body)
+        const limit = knobLimitsReceiveBytes();
         const onData = (c: Buffer) => {
             if (settled) return;
             size += c.length;
-            const limit = knobLimitsReceiveBytes();
             if (size > limit) {
                 onError(new BodyTooLargeError(limit));
                 req.destroy();

@@ -480,8 +480,18 @@ test("#5898 review: the early-hold requestModel supplier is lazy — sub-thresho
         // runs exactly once and the local 429 lands.
         const held = makeFakeRes();
         assert.equal(tryAnswerEarlyHold({ ...earlyHoldBase(logs), method: "POST", bodyBytes: big, requestModel: supplier, now: T0 + 100, res: held }), true);
-        assert.equal(scans, 1, "consulted exactly once when actually used");
+        assert.equal(scans, 0, "an account-wide hold refuses without needing the model");
         assert.equal(held.headStatus, 429);
+
+        // A model-scoped hold needs the model: the supplier runs exactly once.
+        _resetUpstreamThrottleForTest();
+        noteUpstreamThrottle429(URL_A, H_EMPTY, null, T0, "model-x");
+        const scoped = makeFakeRes();
+        assert.equal(tryAnswerEarlyHold({ ...earlyHoldBase(logs), method: "POST", bodyBytes: big, requestModel: supplier, now: T0 + 100, res: scoped }), true);
+        assert.equal(scans, 1, "consulted exactly once when actually used");
+        assert.equal(scoped.headStatus, 429);
+        _resetUpstreamThrottleForTest();
+        noteUpstreamThrottle429(URL_A, H_EMPTY, null, T0);
 
         // The plain-string form still works unchanged.
         const strRes = makeFakeRes();

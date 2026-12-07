@@ -744,14 +744,21 @@ export function upstreamThrottlePeekReject(
     url: string,
     headers: Record<string, string>,
     now: number = Date.now(),
-    requestModel?: string,
+    requestModel?: string | (() => string | undefined),
 ): ThrottleLocalReject | undefined {
     if (!throttle429Enabled()) return undefined;
     const { key } = holdKey(url, headers);
+    // Lazy: the supplier form is an O(body) scan, needed only when a model-scoped hold exists.
+    let resolved = typeof requestModel !== "function";
+    let model = typeof requestModel === "function" ? undefined : requestModel;
+    const modelOf = (): string | undefined => {
+        if (!resolved) { model = (requestModel as () => string | undefined)(); resolved = true; }
+        return model;
+    };
     let rejectState: HoldState | undefined;
     for (const state of holds.values()) {
         if (state.accountKey !== key) continue;
-        if (!state.provisional && state.model !== undefined && state.model !== requestModel) continue;
+        if (!state.provisional && state.model !== undefined && state.model !== modelOf()) continue;
         if (slotBlocked(state, now)) rejectState = strongerReject(rejectState, state);
     }
     for (const group of provisionalGroups.values()) {

@@ -157,6 +157,8 @@ export function storagePragmas(walJournalSizeLimitBytes: number): string[] {
         "PRAGMA synchronous = NORMAL",
         "PRAGMA busy_timeout = 5000",
         "PRAGMA foreign_keys = ON",
+        // perf: the 2 MB default page cache spills mid-transaction once a multi-MB session row is upserted (each later write then pays the spill)
+        "PRAGMA cache_size = -65536",
     ];
     if (walJournalSizeLimitBytes > 0) {
         pragmas.push(`PRAGMA journal_size_limit = ${walJournalSizeLimitBytes}`);

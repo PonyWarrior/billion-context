@@ -482,6 +482,72 @@ export function planIngestReanchor(session: LegacySessionLike): IngestPlan | nul
     return plan;
 }
 
+/** Shallow value snapshot of a flat object (primitives + arrays of primitives);
+ *  null when it holds anything deeper, which disables the memo for it. */
+type ShallowSnap = { keys: string[]; vals: unknown[] };
+function shallowSnap(o: object): ShallowSnap | null {
+    const keys = Object.keys(o);
+    const vals: unknown[] = [];
+    for (const k of keys) {
+        const v = (o as Record<string, unknown>)[k];
+        if (Array.isArray(v)) {
+            for (const x of v) if (x !== null && typeof x === "object") return null;
+            vals.push(v.slice());
+        } else if (v !== null && typeof v === "object") return null;
+        else vals.push(v);
+    }
+    return { keys, vals };
+}
+function snapMatches(o: object, s: ShallowSnap): boolean {
+    const keys = Object.keys(o);
+    if (keys.length !== s.keys.length) return false;
+    for (let i = 0; i < keys.length; i++) {
+        if (keys[i] !== s.keys[i]) return false;
+        const v = (o as Record<string, unknown>)[keys[i]];
+        const w = s.vals[i];
+        if (Array.isArray(v)) {
+            if (!Array.isArray(w) || v.length !== w.length) return false;
+            for (let j = 0; j < v.length; j++) if (v[j] !== w[j]) return false;
+        } else if (v !== w) return false;
+    }
+    return true;
+}
+interface BlockSerOut {
+    summaryJson: string; oneJson: string | null; summaryHash: string; oneHash: string | null; coveredHash: string; payloadJson: string;
+}
+interface BlockSer extends BlockSerOut { b: ShallowSnap; full: ShallowSnap; one: ShallowSnap | null }
+/** Memo of finishPlan's per-block stringify + sha256 (O(history) on every
+ *  delta save). Blocks are re-created each turn and also mutated in place
+ *  (kernel sync.ts/block-ops.ts, stream.ts), so entries are looked up by
+ *  session+blockId and only served when a full shallow value snapshot of the
+ *  block and its views matches (key order included — it shapes the JSON
+ *  bytes): a hit is a pure function of the compared values. */
+const blockSerScopes = new Map<string, Map<string, BlockSer>>();
+const BLOCK_SER_SCOPES_MAX = 32; // bounded: one map per recently saved session
+function blockSerialization(prev: Map<string, BlockSer> | undefined, next: Map<string, BlockSer>, b: CompressionBlock, full: object, one: object | null): BlockSerOut {
+    const hit = prev?.get(b.blockId);
+    if (hit && snapMatches(b, hit.b) && snapMatches(full, hit.full) &&
+        (one === null ? hit.one === null : hit.one !== null && snapMatches(one, hit.one))) {
+        next.set(b.blockId, hit);
+        return hit;
+    }
+    const summaryJson = JSON.stringify(full);
+    const oneJson = one === null ? null : JSON.stringify(one);
+    const covered = { effectiveMessageIds: b.effectiveMessageIds, directMessageIds: b.directMessageIds };
+    const ser = {
+        summaryJson, oneJson,
+        summaryHash: sha256Hex(summaryJson),
+        oneHash: oneJson === null ? null : sha256Hex(oneJson),
+        coveredHash: sha256Hex(JSON.stringify(covered)),
+        payloadJson: JSON.stringify(b),
+    };
+    const sb = shallowSnap(b);
+    const sf = shallowSnap(full);
+    const so = one === null ? null : shallowSnap(one);
+    if (sb && sf && (one === null || so)) next.set(b.blockId, { ...ser, b: sb, full: sf, one: so });
+    return ser;
+}
+
 /** Shared plan tail (everything except the messages log): given the same
  *  log + session, byte-identical output for both planners — the watermark
  *  fast path must not change what a full ingest would write. (#4182: the
@@ -527,13 +593,14 @@ function finishPlan(
     for (const e of log) if (!seqById.has(e.msgId)) seqById.set(e.msgId, e.seq);
 
     const completedViews = completeBlockContents(session.blockContents, session.state.blocks);
+    const prevSer = blockSerScopes.get(session.id);
+    const nextSer = new Map<string, BlockSer>();
     const blocks: BlockRow[] = session.state.blocks.map((b, ord) => {
         const views = completedViews.get(b.blockId);
         const full = views?.full ?? { text: b.summary, count: 0 };
         const one = views?.one ?? null;
-        const summaryJson = JSON.stringify(full);
-        const oneJson = one === null ? null : JSON.stringify(one);
-        const covered = { effectiveMessageIds: b.effectiveMessageIds, directMessageIds: b.directMessageIds };
+        const ser = blockSerialization(prevSer, nextSer, b, full, one);
+        const { summaryJson, oneJson } = ser;
         let startSeq = -1;
         let endSeq = -1;
         for (const id of b.effectiveMessageIds) {
@@ -566,15 +633,18 @@ function finishPlan(
             // #5744: carry the digests so ingestSession can compare against the
             // stored row BEFORE any CAS op (putContent with a precomputed hash
             // recomputes nothing — same bytes, same utf8, same sha256).
-            summaryHash: sha256Hex(summaryJson),
-            oneHash: oneJson === null ? null : sha256Hex(oneJson),
+            summaryHash: ser.summaryHash,
+            oneHash: ser.oneHash,
             supersedesBlockId: null,
             active: b.active,
             createdAt: b.createdAt,
-            coveredHash: sha256Hex(JSON.stringify(covered)),
-            payloadJson: JSON.stringify(b),
+            coveredHash: ser.coveredHash,
+            payloadJson: ser.payloadJson,
         };
     });
+    blockSerScopes.delete(session.id); // re-insert = most recent (LRU order)
+    blockSerScopes.set(session.id, nextSer);
+    if (blockSerScopes.size > BLOCK_SER_SCOPES_MAX) blockSerScopes.delete(blockSerScopes.keys().next().value!);
 
     // #4216/#4242: the orphan journal — blockContents entries whose block is
     // gone from state.blocks (#2695 reap keeps the contents for decompress).

@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import net from "node:net";
 import tls from "node:tls";
 import { Pool, ProxyAgent } from "undici";
@@ -252,29 +252,49 @@ function registryValue(output: string, name: string): string | undefined {
     return output.match(new RegExp(`^\\s*${escaped}\\s+REG_\\w+\\s+(.+)$`, "mi"))?.[1]?.trim();
 }
 
+const WINDOWS_PROXY_REG_ARGS = ["query", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"];
+let windowsProxyRefreshing = false;
+
 function readWindowsSystemProxy(): WindowsSystemProxy {
     if (process.platform !== "win32") return { enabled: false };
     const now = Date.now();
     if (windowsProxyCache && now - windowsProxyCache.at < 5000) return windowsProxyCache.value;
+    if (windowsProxyCache) {
+        // Stale-while-revalidate: a synchronous `reg` spawn blocked every request
+        // (~25 ms) once the 5 s TTL lapsed; refresh off the event loop instead.
+        if (!windowsProxyRefreshing) {
+            windowsProxyRefreshing = true;
+            const startedFor = windowsProxyCache;
+            execFile("reg", WINDOWS_PROXY_REG_ARGS, { encoding: "utf8", windowsHide: true, timeout: 3000 }, (err, stdout) => {
+                windowsProxyRefreshing = false;
+                if (windowsProxyCache !== startedFor) return; // reset (tests) or refreshed meanwhile
+                let value: WindowsSystemProxy = { enabled: false };
+                try { if (!err) value = parseWindowsProxyRegistry(stdout); } catch {}
+                windowsProxyCache = { at: Date.now(), value };
+            });
+        }
+        return windowsProxyCache.value;
+    }
     let value: WindowsSystemProxy = { enabled: false };
     try {
-        const output = execFileSync("reg", [
-            "query",
-            "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
-        ], { encoding: "utf8", windowsHide: true, timeout: 3000, stdio: ["ignore", "pipe", "ignore"] });
-        const enabledRaw = registryValue(output, "ProxyEnable");
-        const enabled = enabledRaw === "0x1" || enabledRaw === "1";
-        const staticProxy = enabled ? parseWindowsProxyServer(registryValue(output, "ProxyServer") ?? "") : {};
-        value = {
-            enabled,
-            ...staticProxy,
-            ...(registryValue(output, "ProxyOverride") ? { bypass: registryValue(output, "ProxyOverride") } : {}),
-            ...(registryValue(output, "AutoConfigURL") ? { autoConfigUrl: registryValue(output, "AutoConfigURL") } : {}),
-        };
+        const output = execFileSync("reg", WINDOWS_PROXY_REG_ARGS, { encoding: "utf8", windowsHide: true, timeout: 3000, stdio: ["ignore", "pipe", "ignore"] });
+        value = parseWindowsProxyRegistry(output);
     } catch {
     }
     windowsProxyCache = { at: now, value };
     return value;
+}
+
+function parseWindowsProxyRegistry(output: string): WindowsSystemProxy {
+    const enabledRaw = registryValue(output, "ProxyEnable");
+    const enabled = enabledRaw === "0x1" || enabledRaw === "1";
+    const staticProxy = enabled ? parseWindowsProxyServer(registryValue(output, "ProxyServer") ?? "") : {};
+    return {
+        enabled,
+        ...staticProxy,
+        ...(registryValue(output, "ProxyOverride") ? { bypass: registryValue(output, "ProxyOverride") } : {}),
+        ...(registryValue(output, "AutoConfigURL") ? { autoConfigUrl: registryValue(output, "AutoConfigURL") } : {}),
+    };
 }
 
 export function resolveProxyDecision(

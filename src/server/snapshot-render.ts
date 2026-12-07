@@ -227,11 +227,18 @@ function loadTranscriptBase(session: Session): TranscriptBase | { reason: string
     const activeBlocks = session.state.blocks.filter((b) => b.active);
     const blockSeeds: { blockId: string; seqs: Set<number>; retired?: boolean }[] = [];
     const coveredSeqUnion = new Set<number>();
+    // One msgId → seqs index instead of a full rows scan per block (was O(blocks × rows) per request).
+    const seqsById = new Map<string, number[]>();
+    for (const r of rows) {
+        const list = seqsById.get(r.msgId);
+        if (list) list.push(r.seq);
+        else seqsById.set(r.msgId, [r.seq]);
+    }
     for (const block of activeBlocks) {
         const blockSeqs = new Set<number>();
-        const wanted = new Set(block.effectiveMessageIds);
-        for (let i = 0; i < rows.length; i++) {
-            if (wanted.has(rows[i].msgId)) blockSeqs.add(rows[i].seq);
+        for (const id of block.effectiveMessageIds) {
+            const list = seqsById.get(id);
+            if (list) for (const seq of list) blockSeqs.add(seq);
         }
         // #3812: no fold-time id resolves against the view — the block cannot
         // be positioned (and its covered region cannot be bounded). Anchoring
@@ -274,7 +281,11 @@ function loadTranscriptBase(session: Session): TranscriptBase | { reason: string
             // covered. A gap (a row neither loaded nor covered — e.g. a
             // concurrent ingest raced the two queries) falls back to one full
             // load rather than rendering a hole.
-            if (coveredSeen !== [...coveredSeqUnion].filter((seq) => rows.some((r) => r.seq === seq)).length || rows.some((r) => !r.msg && !coveredSeqUnion.has(r.seq))) {
+            // Set lookup, not rows.some per covered seq: that was O(covered × rows) (~35 ms/request on a 9k-row session).
+            const rowSeqs = new Set(rows.map((r) => r.seq));
+            let coveredInRows = 0;
+            for (const seq of coveredSeqUnion) if (rowSeqs.has(seq)) coveredInRows++;
+            if (coveredSeen !== coveredInRows || rows.some((r) => !r.msg && !coveredSeqUnion.has(r.seq))) {
                 const full = store.unifiedTailViewRows(session.id);
                 if (full !== null) {
                     const fullBySeq = new Map<number, BiliMessage>();

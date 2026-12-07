@@ -3,9 +3,9 @@
 # Result: E:\dev\bench\runs\<Label>\result.json (local ms per request + sha of every upstream body); bodies in ...\dump\up-N.json
 param([string]$Label = "run", [int]$Turns = 8, [string]$Repo = "E:\dev\bili-perf",
       [string]$Src = "E:\dev\bench\sessions", [string]$Body = "E:\dev\bench\req\b0c62b65.json",
-      [string]$Sid = "b0c62b65-1aa7-4070-96d9-da1f0c3445b0", [int]$UpPort = 18911, [int]$ProxyPort = 18920)
+      [string]$Sid = "b0c62b65-1aa7-4070-96d9-da1f0c3445b0", [int]$UpPort = 18911, [int]$ProxyPort = 18920, [string]$RunsDir = "E:\dev\bench\runs")
 $ErrorActionPreference = "Stop"
-$root = "E:\dev\bench\runs\$Label"
+$root = "$RunsDir\$Label"  # pass an SSD -RunsDir: on E: (HDD) cold index-page reads inflate SQL time ~35ms/insert
 if (Test-Path $root) { Remove-Item -Recurse -Force $root }
 foreach ($d in "sessions","data","state","cache","config\billion-context","dump") { New-Item -ItemType Directory -Force "$root\$d" | Out-Null }
 Copy-Item "$Src\index.db" "$root\sessions\index.db"

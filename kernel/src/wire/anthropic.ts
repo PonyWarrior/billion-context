@@ -144,10 +144,11 @@ export function anthropicToCore(body: AnthropicRequestBody): Flat {
           // plumbing, not content; the ClusterCounter's `_N` keeps duplicate
           // calls distinct. `text` KEEPS the host's insertion order so
           // coreToAnthropic rebuilds byte-stable input objects.
+          const inputText = safeStringify(b.input);
           const base = deriveCanonicalMessageId(
             "assistant",
             "tool-call",
-            canonicalToolArgs(safeStringify(b.input)),
+            canonicalToolArgs(inputText),
             { toolName: b.name },
           );
           const id = clusters.next(base);
@@ -157,7 +158,7 @@ export function anthropicToCore(body: AnthropicRequestBody): Flat {
             contentType: "tool-call",
             toolName: b.name,
             toolCallId: b.id,
-            text: safeStringify(b.input),
+            text: inputText,
           });
           toolNames.set(b.id, b.name);
           if (b.cache_control) cacheControls.set(id, b.cache_control);

@@ -54,6 +54,10 @@ export const CANONICAL_REDACTED_THINKING_TEXT = "[redacted_thinking]";
  * normalize without guessing at semantics.
  */
 export function canonicalToolArgs(argsText: string): string {
+  return idMemo.get("args", argsText, () => canonicalToolArgsUncached(argsText));
+}
+
+function canonicalToolArgsUncached(argsText: string): string {
   const trimmed = argsText.trim();
   if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return argsText;
   try {
@@ -89,16 +93,45 @@ export function __setMessageIdSaltForTests(salt: string | null): void {
     idSalt = salt;
 }
 
+/** Content-keyed memo for the per-message sha256s: every request re-converts
+ *  the whole (mostly unchanged) history, so the same texts are hashed again
+ *  and again. Keyed by the exact input strings (no staleness possible);
+ *  bounded by two generations of ~MEMO_GEN_CHARS key chars each. */
+const MEMO_GEN_CHARS = 32 * 1024 * 1024;
+class ContentMemo {
+  private cur = new Map<string, Map<string, string>>();
+  private prev = new Map<string, Map<string, string>>();
+  private chars = 0;
+  get(ns: string, key: string, compute: () => string): string {
+    const hit = this.cur.get(ns)?.get(key);
+    if (hit !== undefined) return hit;
+    const v = this.prev.get(ns)?.get(key) ?? compute();
+    let m = this.cur.get(ns);
+    if (m === undefined) this.cur.set(ns, (m = new Map()));
+    m.set(key, v);
+    // `?.`: untyped wire fields reach here (signature-only thinking has no text).
+    this.chars += (key?.length ?? 0) + ns.length;
+    if (this.chars > MEMO_GEN_CHARS) {
+      this.prev = this.cur;
+      this.cur = new Map();
+      this.chars = 0;
+    }
+    return v;
+  }
+}
+const idMemo = new ContentMemo();
+
 export function deriveCanonicalMessageId(
   role: string,
   contentType: string,
   text: string,
   options: { toolName?: string; mediaFingerprint?: string } = {},
 ): string {
-  const seed =
-    `${idSalt ? idSalt + "|" : ""}${role}|${contentType}||${options.toolName ?? ""}|${text}` +
-    (options.mediaFingerprint !== undefined ? `|${options.mediaFingerprint}` : "");
-  return "h_" + hashId(seed);
+  // Everything but `text` goes in the namespace key, so the memo never
+  // concatenates (or flattens) the possibly-huge text into a new string.
+  const head = `${idSalt ? idSalt + "|" : ""}${role}|${contentType}||${options.toolName ?? ""}|`;
+  const tail = options.mediaFingerprint !== undefined ? `|${options.mediaFingerprint}` : "";
+  return idMemo.get(`${head.length}:${head}${tail}`, text, () => "h_" + hashId(head + text + tail));
 }
 
 /** #3751 — media fingerprint for image-bearing cores.
@@ -116,7 +149,7 @@ export function deriveCanonicalMessageId(
  * base id is INTENDED — `_N` stays as the ordinal for true duplicates only.
  * Non-image ids never gain the sixth slot, so they stay byte-identical. */
 export function imageMediaFingerprint(base64OrUrl: string): string {
-  return hashId(base64OrUrl);
+  return idMemo.get("media", base64OrUrl, () => hashId(base64OrUrl));
 }
 
 /** Stable seed for opaque wire items (responses reasoning items without

@@ -45,7 +45,7 @@ import { canonicalDigest, canonicalize, sha256 } from "./canonical.ts";
 import { sqliteCorruptionDetail } from "./sqlite-errors.ts";
 import { recordSidecarInstance, recordSidecarOpenFailure } from "./runtime-status.ts";
 import type { SqliteEngineName, SqliteEngineSource } from "./driver.ts";
-import type { MessageRow, BlockRow, SessionRow, RefRow, MessageRefContentRow, MessageIdContentRow } from "./store.js";
+import type { MessageRow, BlockRow, SessionRow, RefRow, MessageRefContentRow, MessageIdContentRow, IngestSessionInput } from "./store.js";
 import type { CoreMessage, MessageContentStore } from "acp-kernel";
 
 // True once quick_check proved this process's index corrupt. such a boot is
@@ -141,6 +141,47 @@ function applyProvenCorruptionPolicy(
 }
 
 const VERIFY_BATCH_SIZE = 32;
+
+/** Structural equality of plain JSON-shaped plan data (key order ignored). */
+function sameData(a: unknown, b: unknown): boolean {
+    if (a === b) return true;
+    if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+    if (Array.isArray(a)) {
+        if (!Array.isArray(b) || a.length !== b.length) return false;
+        for (let i = 0; i < a.length; i++) if (!sameData(a[i], b[i])) return false;
+        return true;
+    }
+    if (Array.isArray(b)) return false;
+    const ka = Object.keys(a);
+    if (ka.length !== Object.keys(b).length) return false;
+    for (const k of ka) {
+        if (!Object.prototype.hasOwnProperty.call(b, k) || !sameData((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k])) return false;
+    }
+    return true;
+}
+/** sessions-row columns that ingestSession only copies into the row (no other
+ *  leg reads them), so a change there needs nothing but the row upsert. */
+const ROW_ONLY_SESSION_COLUMNS = new Set(["updatedAt", "statsJson", "metadataJson", "metaJson", "label", "title", "hostTitle"]);
+/** Every plan row except the appended messages log and the row-only session
+ *  columns is identical. */
+function samePlanRows(a: IngestSessionInput, b: IngestSessionInput): boolean {
+    const ka = Object.keys(a).filter((k) => k !== "messages");
+    const kb = Object.keys(b).filter((k) => k !== "messages");
+    if (ka.length !== kb.length) return false;
+    for (const k of ka) {
+        if (k === "session") continue;
+        if (!sameData((a as unknown as Record<string, unknown>)[k], (b as unknown as Record<string, unknown>)[k])) return false;
+    }
+    const sa = a.session as unknown as Record<string, unknown>;
+    const sb = b.session as unknown as Record<string, unknown>;
+    const sk = Object.keys(sa);
+    if (sk.length !== Object.keys(sb).length) return false;
+    for (const k of sk) {
+        if (!Object.prototype.hasOwnProperty.call(sb, k)) return false;
+        if (!ROW_ONLY_SESSION_COLUMNS.has(k) && !sameData(sa[k], sb[k])) return false;
+    }
+    return true;
+}
 
 /** Bound transient CAS strings during normal cold loads, not the retained history. */
 const VIEW_READ_BATCH_SIZE = 32;
@@ -338,6 +379,11 @@ export class UnifiedShadow {
     /** #3133: per-session ingest counters (verify sampling). Per-process
      *  only — nothing persisted, no schema change. */
     private readonly ingestCounts = new Map<string, number>();
+    /** Last landed delta plan per session + the DB change stamp right after it
+     *  committed: lets an identical re-save (same rows, no new messages, DB
+     *  untouched since) skip a transaction that could only rewrite the same
+     *  bytes. Bounded LRU. */
+    private readonly landedDeltaPlans = new Map<string, { plan: IngestSessionInput; stamp: string }>();
     /** Warn-dedup key of the last logged failure — the error message itself
      *  (#5140: one warn per distinct message, no per-turn spam). #5627 makes
      *  the message victim-specific where possible, so distinct victims still
@@ -921,15 +967,38 @@ export class UnifiedShadow {
             }
             const plan = planIngestDelta(legacy, mark.seq, mark.tailSeqs, { msgId: boundary.msgId, contentHash: boundary.contentHash }, hasRawTail, head);
             if (plan) {
+                // Same-tick re-save (e.g. ingestRowsNow right after the in-request
+                // flush): nothing new to append, every non-session row is what the
+                // last landed plan wrote and no DB row changed since. Every other
+                // leg of ingestSession would compare equal and write nothing, so
+                // write at most the sessions row (or nothing when it is equal too).
+                const landed = this.landedDeltaPlans.get(legacy.id);
+                if (landed && plan.messages.length === 0 && samePlanRows(landed.plan, plan)) {
+                    if (sameData(landed.plan.session, plan.session) && landed.stamp === this.sync.changeStamp()) {
+                        this.stats.deltaIngests++;
+                        return true;
+                    }
+                    if (this.sync.ingestSessionRowOnly(plan.session, mark.seq, landed.stamp)) {
+                        this.stats.deltaIngests++;
+                        this.landedDeltaPlans.set(legacy.id, { plan, stamp: this.sync.changeStamp() });
+                        return true;
+                    }
+                }
                 const applied = this.sync.ingestSession(plan, {
                     trustedSeq: mark.seq,
                     boundaryMsgId: boundary.msgId,
                     boundaryHash: boundary.contentHash,
                     trustedTailSeqs: mark.tailSeqs,
                 });
-                if (applied) this.stats.deltaIngests++;
+                this.landedDeltaPlans.delete(legacy.id);
+                if (applied) {
+                    this.stats.deltaIngests++;
+                    this.landedDeltaPlans.set(legacy.id, { plan, stamp: this.sync.changeStamp() });
+                    if (this.landedDeltaPlans.size > 32) this.landedDeltaPlans.delete(this.landedDeltaPlans.keys().next().value!);
+                }
                 return applied;
             }
+            this.landedDeltaPlans.delete(legacy.id);
             // #7474 window re-anchor: envelope (folded-render) shapes that
             // violate strict-append — the pf-window lane's sliding tail
             // window — resolve per-row by indexed identity instead of the

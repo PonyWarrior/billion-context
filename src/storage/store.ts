@@ -1607,6 +1607,109 @@ export class UnifiedStore {
      *  steady-state shortcut must not apply. */
     private retiredCountMemo = new Map<string, number>();
 
+    /** The ingest's sessions-row upsert (shared by ingestSession and
+     *  ingestSessionRowOnly so both write byte-identical rows). */
+    private upsertSessionRow(s: SessionRow, watermark: number | null, envelopeImport: boolean): void {
+        // Lineage belongs to the first parent, including its nullable fork
+        // point. Later metadata must not reparent or mix the stored pair.
+        this.db
+            .prepare(
+                `INSERT INTO sessions (session_id, parent_session_id, fork_point_seq, protocol, label, title, host_title, namespace, origin,
+                   status, created_at, updated_at, next_block_id, next_run_id,
+                   meta_json, stats_json, metadata_json, kstate_json, tail_json, ccr_json, last_ingested_seq, orphans_json)
+                 VALUES (@sessionId, @parentSessionId, @forkPointSeq, @protocol, @label, @title, @hostTitle, @namespace, @origin,
+                   @status, @createdAt, @updatedAt, @nextBlockId, @nextRunId,
+                   @metaJson, @statsJson, @metadataJson, @kstateJson, @tailJson, @ccrJson, @lastIngestedSeq, @orphansJson)
+                 ON CONFLICT(session_id) DO UPDATE SET
+                   parent_session_id = COALESCE(sessions.parent_session_id, excluded.parent_session_id),
+                   fork_point_seq = CASE WHEN sessions.parent_session_id IS NULL THEN excluded.fork_point_seq ELSE sessions.fork_point_seq END,
+                   protocol = excluded.protocol,
+                   label = excluded.label,
+                   title = excluded.title,
+                   host_title = excluded.host_title,
+                   namespace = excluded.namespace,
+                   origin = excluded.origin,
+                   status = excluded.status,
+                   updated_at = excluded.updated_at,
+                   next_block_id = excluded.next_block_id,
+                   next_run_id = excluded.next_run_id,
+                   meta_json = excluded.meta_json,
+                   -- 2026-11-21 (#7156 incident): an ENVELOPE import must never
+                   -- REGRESS the stored lifetime counters. The envelope's stats
+                   -- come from whichever process last rendered it — a degraded
+                   -- zero-copy instance carries only its own few requests, so a
+                   -- blind overwrite replaced a 1563-request/169M-token row with
+                   -- {"requests":2}. Counters are lifetime-monotonic within a
+                   -- lineage, so a smaller incoming total names a partial or
+                   -- foreign lineage: keep the stored row. Organic saves keep
+                   -- the blind overwrite — the live writer IS the counter.
+                   stats_json = CASE
+                       WHEN @statsGuard = 1
+                            AND json_valid(sessions.stats_json)
+                            AND json_valid(excluded.stats_json)
+                            AND json_extract(excluded.stats_json, '$.requests') IS NOT NULL
+                            AND json_extract(sessions.stats_json, '$.requests')
+                                >= json_extract(excluded.stats_json, '$.requests')
+                       THEN sessions.stats_json
+                       ELSE excluded.stats_json
+                   END,
+                   metadata_json = CASE WHEN metadata_json IS excluded.metadata_json THEN sessions.metadata_json ELSE excluded.metadata_json END,
+                   kstate_json = CASE WHEN kstate_json IS excluded.kstate_json THEN sessions.kstate_json ELSE excluded.kstate_json END,
+                   tail_json = excluded.tail_json,
+                   ccr_json = CASE WHEN ccr_json IS excluded.ccr_json THEN sessions.ccr_json ELSE excluded.ccr_json END,
+                   last_ingested_seq = excluded.last_ingested_seq,
+                   -- #6780: no same-value skip here (or for the #6325 columns): an unchanged
+                   -- OVERFLOW blob (a JSON column big enough to spill onto overflow pages) is
+                   -- copied onto fresh pages whenever ANY column of this row changes, so a
+                   -- CASE-when skip only saves inline-size values. Moving the big blobs out of
+                   -- the row (table-ization) is the real byte-cost fix.
+                   orphans_json = excluded.orphans_json`,
+            )
+            .run({
+                sessionId: s.sessionId,
+                parentSessionId: s.parentSessionId ?? null,
+                forkPointSeq: s.forkPointSeq ?? null,
+                protocol: s.protocol ?? null,
+                label: s.label ?? null,
+                title: s.title ?? null,
+                hostTitle: s.hostTitle ?? null,
+                namespace: s.namespace ?? "proxy",
+                origin: s.origin ?? null,
+                status: s.status ?? "active",
+                createdAt: s.createdAt,
+                updatedAt: s.updatedAt,
+                nextBlockId: s.nextBlockId,
+                nextRunId: s.nextRunId,
+                metaJson: s.metaJson,
+                statsJson: s.statsJson,
+                metadataJson: s.metadataJson,
+                kstateJson: s.kstateJson,
+                tailJson: s.tailJson,
+                ccrJson: s.ccrJson,
+                statsGuard: envelopeImport ? 1 : 0,
+                lastIngestedSeq: watermark,
+                // #4216/#4242: orphan journal rides the normal upsert with
+                // MERGE semantics (existing entries survive — LazyBlockContents
+                // means the live map may not carry trimmed entries).
+                orphansJson: this.applyOrphanBlocks(s.sessionId, s.orphansJson ?? null),
+            });
+    }
+
+    /** A delta ingest whose plan differs from the last landed one ONLY in
+     *  sessions-row columns that nothing else in ingestSession reads: every
+     *  other leg would compare equal and write nothing, so only the row is
+     *  written. Refuses (false → caller runs the full ingestSession) unless
+     *  the DB is still exactly as the landed ingest left it (`expectStamp`,
+     *  re-checked under the write lock). */
+    ingestSessionRowOnly(s: SessionRow, watermark: number, expectStamp: string): boolean {
+        if (!this.legacyTablesPresent) return false;
+        return this.db.transaction((): boolean => {
+            if (this.changeStamp() !== expectStamp) return false;
+            this.upsertSessionRow(s, watermark, false);
+            return true;
+        });
+    }
+
     ingestSession(
         input: IngestSessionInput,
         delta?: { trustedSeq: number; boundaryMsgId: string; boundaryHash: string; trustedTailSeqs: number[] },
@@ -1837,89 +1940,7 @@ export class UnifiedStore {
                     }
                 }
             }
-            // Lineage belongs to the first parent, including its nullable fork
-            // point. Later metadata must not reparent or mix the stored pair.
-            this.db
-                .prepare(
-                    `INSERT INTO sessions (session_id, parent_session_id, fork_point_seq, protocol, label, title, host_title, namespace, origin,
-                       status, created_at, updated_at, next_block_id, next_run_id,
-                       meta_json, stats_json, metadata_json, kstate_json, tail_json, ccr_json, last_ingested_seq, orphans_json)
-                     VALUES (@sessionId, @parentSessionId, @forkPointSeq, @protocol, @label, @title, @hostTitle, @namespace, @origin,
-                       @status, @createdAt, @updatedAt, @nextBlockId, @nextRunId,
-                       @metaJson, @statsJson, @metadataJson, @kstateJson, @tailJson, @ccrJson, @lastIngestedSeq, @orphansJson)
-                     ON CONFLICT(session_id) DO UPDATE SET
-                       parent_session_id = COALESCE(sessions.parent_session_id, excluded.parent_session_id),
-                       fork_point_seq = CASE WHEN sessions.parent_session_id IS NULL THEN excluded.fork_point_seq ELSE sessions.fork_point_seq END,
-                       protocol = excluded.protocol,
-                       label = excluded.label,
-                       title = excluded.title,
-                       host_title = excluded.host_title,
-                       namespace = excluded.namespace,
-                       origin = excluded.origin,
-                       status = excluded.status,
-                       updated_at = excluded.updated_at,
-                       next_block_id = excluded.next_block_id,
-                       next_run_id = excluded.next_run_id,
-                       meta_json = excluded.meta_json,
-                       -- 2026-11-21 (#7156 incident): an ENVELOPE import must never
-                       -- REGRESS the stored lifetime counters. The envelope's stats
-                       -- come from whichever process last rendered it — a degraded
-                       -- zero-copy instance carries only its own few requests, so a
-                       -- blind overwrite replaced a 1563-request/169M-token row with
-                       -- {"requests":2}. Counters are lifetime-monotonic within a
-                       -- lineage, so a smaller incoming total names a partial or
-                       -- foreign lineage: keep the stored row. Organic saves keep
-                       -- the blind overwrite — the live writer IS the counter.
-                       stats_json = CASE
-                           WHEN @statsGuard = 1
-                                AND json_valid(sessions.stats_json)
-                                AND json_valid(excluded.stats_json)
-                                AND json_extract(excluded.stats_json, '$.requests') IS NOT NULL
-                                AND json_extract(sessions.stats_json, '$.requests')
-                                    >= json_extract(excluded.stats_json, '$.requests')
-                           THEN sessions.stats_json
-                           ELSE excluded.stats_json
-                       END,
-                       metadata_json = CASE WHEN metadata_json IS excluded.metadata_json THEN sessions.metadata_json ELSE excluded.metadata_json END,
-                       kstate_json = CASE WHEN kstate_json IS excluded.kstate_json THEN sessions.kstate_json ELSE excluded.kstate_json END,
-                       tail_json = excluded.tail_json,
-                       ccr_json = CASE WHEN ccr_json IS excluded.ccr_json THEN sessions.ccr_json ELSE excluded.ccr_json END,
-                       last_ingested_seq = excluded.last_ingested_seq,
-                       -- #6780: no same-value skip here (or for the #6325 columns): an unchanged
-                       -- OVERFLOW blob (a JSON column big enough to spill onto overflow pages) is
-                       -- copied onto fresh pages whenever ANY column of this row changes, so a
-                       -- CASE-when skip only saves inline-size values. Moving the big blobs out of
-                       -- the row (table-ization) is the real byte-cost fix.
-                       orphans_json = excluded.orphans_json`,
-                )
-                .run({
-                    sessionId: s.sessionId,
-                    parentSessionId: s.parentSessionId ?? null,
-                    forkPointSeq: s.forkPointSeq ?? null,
-                    protocol: s.protocol ?? null,
-                    label: s.label ?? null,
-                    title: s.title ?? null,
-                    hostTitle: s.hostTitle ?? null,
-                    namespace: s.namespace ?? "proxy",
-                    origin: s.origin ?? null,
-                    status: s.status ?? "active",
-                    createdAt: s.createdAt,
-                    updatedAt: s.updatedAt,
-                    nextBlockId: s.nextBlockId,
-                    nextRunId: s.nextRunId,
-                    metaJson: s.metaJson,
-                    statsJson: s.statsJson,
-                    metadataJson: s.metadataJson,
-                    kstateJson: s.kstateJson,
-                    tailJson: s.tailJson,
-                    ccrJson: s.ccrJson,
-                    statsGuard: opts?.envelopeImport === true ? 1 : 0,
-                    lastIngestedSeq: watermark,
-                    // #4216/#4242: orphan journal rides the normal upsert with
-                    // MERGE semantics (existing entries survive — LazyBlockContents
-                    // means the live map may not carry trimmed entries).
-                    orphansJson: this.applyOrphanBlocks(s.sessionId, s.orphansJson ?? null),
-                });
+            this.upsertSessionRow(s, watermark, opts?.envelopeImport === true);
 
             // #6785 step 8: row-backed kstate fields ride the same tx (the
             // column keeps only the bounded fields — see splitKstate).
@@ -3293,6 +3314,15 @@ export class UnifiedStore {
      * tick is a checkpoint burst, not per-row statement cost; the two must be
      * told apart from the log alone. Returns null when there is nothing to
      * report (no WAL file). Never throws into the caller. */
+    /** "Has anything written to this DB since?" stamp: data_version moves on
+     *  commits by OTHER connections, total_changes() on every row this
+     *  connection writes. Equal stamps = no row changed in between. */
+    changeStamp(): string {
+        const dv = this.db.prepare("PRAGMA data_version").get() as { data_version: number };
+        const tc = this.db.prepare("SELECT total_changes() AS c").get() as { c: number };
+        return `${dv.data_version}:${tc.c}`;
+    }
+
     walDiagnosticsSuffix(): string | null {
         let walBytes: number;
         try {

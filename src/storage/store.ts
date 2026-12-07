@@ -2012,14 +2012,15 @@ export class UnifiedStore {
                 start_ref: number | null; end_ref: number | null; tier: number;
                 summary_hash: string; one_hash: string | null; supersedes_block_id: string | null;
                 active: number; created_at: number; covered_hash: string; payload_json: string;
-                summary_bytes: Buffer | null; start_msgid: string | null; end_msgid: string | null;
+                summary_bytes: number | null; start_msgid: string | null; end_msgid: string | null;
             };
             const storedBlocks = new Map<string, StoredBlockRow>();
             for (const row of this.db
                 .prepare(
                     "SELECT block_id, ord, start_seq, end_seq, start_ref, end_ref, tier, " +
                     "summary_hash, one_hash, supersedes_block_id, active, created_at, covered_hash, payload_json, " +
-                    "summary_bytes, start_msgid, end_msgid " +
+                    // perf: only presence is ever checked — reading the blobs (14.5 MB on a 114-block session) cost ~17 ms/save
+                    "CASE WHEN summary_bytes IS NULL THEN NULL ELSE 1 END AS summary_bytes, start_msgid, end_msgid " +
                     "FROM blocks WHERE session_id = ?",
                 )
                 .all(s.sessionId) as StoredBlockRow[]) {
@@ -2126,19 +2127,28 @@ export class UnifiedStore {
                 // yields no span → boundsForCovered demotes it honestly; if that
                 // empties the whole claim the -1 sentinel preserves stored bounds (#4608).
                 const wantedIds = Array.from(wanted);
-                for (let i = 0; i < wantedIds.length; i += SEQ_SPAN_QUERY_BATCH) {
+                const addSpan = (r: { msg_id: string; seq: number }): void => {
+                    const cur = seqSpanById.get(r.msg_id);
+                    if (!cur) seqSpanById.set(r.msg_id, [r.seq, r.seq]);
+                    else {
+                        if (r.seq < cur[0]) cur[0] = r.seq;
+                        if (r.seq > cur[1]) cur[1] = r.seq;
+                    }
+                };
+                // perf: past a few batches one scan of the session's live rows beats N `IN (...)` probes (same rows, filtered here)
+                if (wantedIds.length > SEQ_SPAN_QUERY_BATCH * 4) {
+                    for (const r of this.db
+                        .prepare("SELECT msg_id, seq FROM messages WHERE session_id = ? AND retired_at IS NULL")
+                        .all(s.sessionId) as Array<{ msg_id: string; seq: number }>) {
+                        if (wanted.has(r.msg_id)) addSpan(r);
+                    }
+                }
+                else for (let i = 0; i < wantedIds.length; i += SEQ_SPAN_QUERY_BATCH) {
                     const ids = wantedIds.slice(i, i + SEQ_SPAN_QUERY_BATCH);
                     const rows = this.db
                         .prepare(`SELECT msg_id, seq FROM messages WHERE session_id = ? AND msg_id IN (${ids.map(() => "?").join(", ")}) AND retired_at IS NULL`)
                         .all(s.sessionId, ...ids) as Array<{ msg_id: string; seq: number }>;
-                    for (const r of rows) {
-                        const cur = seqSpanById.get(r.msg_id);
-                        if (!cur) seqSpanById.set(r.msg_id, [r.seq, r.seq]);
-                        else {
-                            if (r.seq < cur[0]) cur[0] = r.seq;
-                            if (r.seq > cur[1]) cur[1] = r.seq;
-                        }
-                    }
+                    for (const r of rows) addSpan(r);
                 }
             }
             const boundsForCovered = (payloadJson: string): [number, number] => {
@@ -5378,7 +5388,20 @@ export class UnifiedStore {
         }
         gaps.push([lower, undefined]);
         const rows: Record<string, unknown>[] = [];
-        for (let offset = 0; offset < gaps.length; offset += 200) {
+        // perf: many gaps → SQLite evaluates the whole OR chain per row; one ordered scan filtered by the same (sorted, disjoint) gaps is identical and ~10× cheaper
+        if (gaps.length > 16) {
+            let g = 0;
+            for (const row of this.db
+                .prepare("SELECT seq, msg_id, ref, ref_num, role, kind, content_hash, ts FROM messages WHERE session_id = ? AND retired_at IS NULL ORDER BY seq")
+                .all(sessionId) as Record<string, unknown>[]) {
+                const seq = row.seq as number;
+                while (g < gaps.length && gaps[g]![1] !== undefined && seq >= gaps[g]![1]!) g++;
+                if (g === gaps.length) break;
+                const lo = gaps[g]![0];
+                if (lo === undefined || seq > lo) rows.push(row);
+            }
+        }
+        else for (let offset = 0; offset < gaps.length; offset += 200) {
             const params: unknown[] = [sessionId];
             const clauses = gaps.slice(offset, offset + 200).map(([lo, hi]) => {
                 const bounds: string[] = [];

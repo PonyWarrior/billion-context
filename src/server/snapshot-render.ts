@@ -582,8 +582,15 @@ interface ShadowClassify {
 }
 
 export function classifyShadowForTest(x: ShadowClassifyInput): ShadowClassify {
+    // perf: each message's sig is needed 2× (membership + digest); compute once per object for this call
+    const sigMemo = new Map<BiliMessage, string>();
+    const sigOf = (m: BiliMessage): string => {
+        let s = sigMemo.get(m);
+        if (s === undefined) sigMemo.set(m, (s = identitySig(m)));
+        return s;
+    };
     const digest = (msgs: BiliMessage[]): string =>
-        createHash("sha256").update(msgs.map((m) => `${m.id}\u0000${identitySig(m)}`).join("\u0001")).digest("hex").slice(0, 16);
+        createHash("sha256").update(msgs.map((m) => `${m.id}\u0000${sigOf(m)}`).join("\u0001")).digest("hex").slice(0, 16);
     const isAnchor = (m: BiliMessage): boolean => typeof m.id === "string" && m.id.startsWith("acp_summary_");
     const viewIds = new Set<string>();
     const viewSigCount = new Map<string, number>();
@@ -592,13 +599,13 @@ export function classifyShadowForTest(x: ShadowClassifyInput): ShadowClassify {
         if (isAnchor(m)) continue;
         viewIds.add(m.id);
         idCount.set(m.id, (idCount.get(m.id) ?? 0) + 1);
-        const sig = identitySig(m);
+        const sig = sigOf(m);
         viewSigCount.set(sig, (viewSigCount.get(sig) ?? 0) + 1);
     }
     let lostTail = 0;
     let suppressed = 0;
     for (const m of x.clientMsgs) {
-        const inView = viewIds.has(m.id) || (viewSigCount.get(identitySig(m)) ?? 0) > 0;
+        const inView = viewIds.has(m.id) || (viewSigCount.get(sigOf(m)) ?? 0) > 0;
         if (x.coveredClientIds.has(m.id)) {
             if (!inView) suppressed++; // expected fold suppression: info, never an error
             continue;

@@ -82,7 +82,8 @@ for (const engine of ["node:sqlite", "better-sqlite3"] as const) {
             const rows = read === "all" ? store.getMessages("target")
                 : store.uncoveredRows("target", read === "uncovered-full" ? [] : Array.from({ length: 502 }, (_, i) => [i * 2, i * 2] as [number, number]));
             assert.equal(rows.length, read === "uncovered" ? 501 : 1003);
-            assert.equal(count().count, read === "uncovered" ? 5 : 4);
+            // uncovered: 503 gaps → one ordered live-row scan (not 3 OR-chain batches) + 2 content batches
+            assert.equal(count().count, read === "uncovered" ? 3 : 4);
             assert.ok(count().maxPayloadRows <= 500, "body batches must not grow with the whole history");
         });
     }

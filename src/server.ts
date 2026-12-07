@@ -2443,7 +2443,7 @@ const WATCHER_TICK_MS = 2_000;
 // #3544: how long a heartbeat-opted owner may go silent before the watchdog
 // counts it dead even though its pid still exists (recycled). 3 missed beats
 // at the 5s client interval, tolerant of scheduler skew on a busy host.
-const WATCHER_HEARTBEAT_GRACE_MS = 15_000;
+const WATCHER_HEARTBEAT_GRACE_MS = 180_000; // LOCAL: busy-but-alive OpenCode must not trip the watchdog (#7871)
 
 /** #3544: pure liveness verdict for one watched pid. A pid is dead when
  *  kill(pid,0) says so, OR when it opted into heartbeats and went quiet past

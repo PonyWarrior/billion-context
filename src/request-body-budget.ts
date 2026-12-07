@@ -2,7 +2,7 @@ import { limitsOutboundBytes, limitsReceiveBytes } from "./knobs.js";
 
 export const MAX_REQUEST_BYTES = 100 * 1024 * 1024;
 export const MAX_DECODED_REQUEST_BYTES = 2 * MAX_REQUEST_BYTES;
-const MAX_LARGE_DECODED_REQUESTS = 2;
+const MAX_LARGE_DECODED_REQUESTS = 6; // LOCAL: several big sessions at once
 let largeDecodedRequests = 0;
 
 // #5794: the slot budget above was keyed on limitsReceiveBytes() — whose #3128

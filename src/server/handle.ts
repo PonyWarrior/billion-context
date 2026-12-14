@@ -67,6 +67,7 @@ import { matchModelEndpoint } from "../model-endpoints.js";
 import { autoModeForgeEnabled, dshAuthoredCompactionEnabled, egressPlaneGateOn, imageRescaleEnabled, limitsDecodedBytes as knobLimitsDecodedBytes, limitsIngestBytes as knobLimitsIngestBytes, noInjectTool as knobNoInjectTool, pluginBypassOverride, rawDumpDir as knobRawDumpDir } from "../knobs.js";
 import { buildForgeResponse, classifierForgeVariant, estimateCjkTokens, isAutoModeClassifier, requestText, summarizeAction } from "../auto-mode-forge.js";
 import { extractConversationId, isV1BackgroundSideRequest, isV1InternalRequest, unwrapV1Internal } from "../v1internal.js";
+import { isInteractionsPath, isInteractionsRequest, unwrapInteractions } from "../google-interactions.js";
 import { anthropicBetaContextWindow, anthropicBetaMessageThreads, BILI_HOP_HEADER, capRegistryWindowByStandard, expandedContextSuffixWindow, launcherContextWindow, launcherMaxOutput, noteUnresolvedModelSession, noteWindowSource, UNRESOLVED_MODEL_SESSION_THRESHOLD } from "./context-window.js";
 import { NO_IDENTITY_MESSAGE, safeSessionId } from "./headers.js";
 import { demoteGate, hasLeakedBiliToolsOnly, hasSingleShotBudget, isAudioOutputCall, isClaudeCodeTitleRequest, isDshAutoReviewRequest, isDshSingleShotSidecar, isDshTitleRequest, isMcodeOneShotAuxRequest, isMcodeTitleRequest, isOpencodeTitleRequest, isResponsesServerToolSingleShot, isServerToolUtilityCall, isSideRequest, isStructuredOutputCall, resolveSideLane, restoreOutputBudget, sideRequestGuard, stripLeakedBiliTools } from "./side-request.js";
@@ -558,7 +559,7 @@ async function handleRequest(
                       ? "anthropic"
                       : zedPath.endsWith("/responses") || responsesCompact
                         ? "responses"
-                        : googlePathKind(zedPath) !== null
+                        : googlePathKind(zedPath) !== null || isInteractionsPath(zedPath)
                           ? "google"
                           : null);
         }
@@ -837,6 +838,21 @@ async function handleRequest(
     let v1Meta: Record<string, unknown> | undefined;
     let v1Model: string | undefined;
     let v1ConvId: string | undefined;
+    // Google Interactions dialect: a stateless full-history request from a plugin
+    // lane is translated to a standard GoogleRequest and rides the v1Meta egress
+    // plumbing. Anything else on that path keeps no `contents` and so stays the
+    // verbatim relay it always was (noVendorConversation below).
+    let ixStream: boolean | undefined;
+    if (protocol === "google" && parsed !== null && pluginAgentHeader(req.headers) !== undefined && isInteractionsRequest(urlPath, parsed)) {
+        const unwrapped = unwrapInteractions(parsed as Record<string, unknown>);
+        parsed = unwrapped.inner;
+        v1Meta = unwrapped.meta;
+        v1Model = unwrapped.model;
+        ixStream = unwrapped.stream;
+        // The host's message-id list counts ITS messages, not the translated cores.
+        delete req.headers["x-bili-msg-ids"];
+        log("debug", `interactions request translated to the google lane (model=${v1Model ?? "?"} stream=${ixStream})`);
+    }
     if (protocol === "google" && parsed !== null && isV1InternalRequest(urlPath, parsed)) {
         const unwrapped = unwrapV1Internal(parsed as Record<string, unknown>);
         parsed = unwrapped.inner;
@@ -3090,7 +3106,7 @@ async function handleRequest(
                 protocol,
                 model: throttleModel,
                 stream: protocol === "google"
-                    ? googlePathKind(urlPath) === "stream-generate"
+                    ? ixStream ?? googlePathKind(urlPath) === "stream-generate"
                     : protocol === "anthropic" && vertexModel !== undefined
                       ? urlPath.includes(":streamRawPredict")
                       : requestStream,
@@ -3514,7 +3530,7 @@ async function handleRequest(
                         // v1internal dialect the model rides in the envelope meta
                         // instead of the path — fall back to it so Prepared carries
                         // a real model (the loop's synthetic frames read it back).
-                        return await prepareGoogle(work as GoogleRequestBody, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, nativeWindow, googleModel ?? v1Model, googlePathKind(urlPath) === "stream-generate", visibilityMarkers, upstreamOrigin, req, decide);
+                        return await prepareGoogle(work as GoogleRequestBody, opts, core, reqConfig, reqPrompts, reqSurface, log, session, pluginMode, nativeWindow, googleModel ?? v1Model, ixStream ?? googlePathKind(urlPath) === "stream-generate", visibilityMarkers, upstreamOrigin, req, ixStream === undefined ? decide : undefined);
                     }
                     // #6181 B3: a PLUGIN-lane chained round whose input
                     // carries no ARRAY content (absent or empty — a

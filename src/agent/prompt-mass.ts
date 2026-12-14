@@ -30,7 +30,7 @@ const PROMPT_KEYS: Record<WireProtocol, readonly string[]> = {
     openai: ["messages", "tools"],
     anthropic: ["messages", "tools", "system"],
     google: ["contents", "systemInstruction", "tools"],
-    responses: ["input", "instructions", "tools"],
+    responses: ["input", "instructions", "system_instruction", "tools"],
 };
 
 interface WirePromptMass {

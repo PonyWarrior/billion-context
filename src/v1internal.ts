@@ -17,6 +17,7 @@
 // be used as conversation identity; extractConversationId does that instead.
 
 import { normalizeSseLineEndings, finalizeSseLineEndings } from "./sse-util.js";
+import { isInteractionsMeta, wrapInteractions } from "./google-interactions.js";
 
 const V1_MODEL_ENDPOINTS = ["streamGenerateContent", "generateContent", "countTokens"] as const;
 
@@ -56,6 +57,8 @@ export function unwrapV1Internal(
 }
 
 export function wrapV1Internal(inner: Record<string, unknown>, meta: Record<string, unknown>): Record<string, unknown> {
+    // The Interactions dialect rides the same egress plumbing (see google-interactions.ts).
+    if (isInteractionsMeta(meta)) return wrapInteractions(inner, meta);
     return { ...meta, request: inner };
 }
 

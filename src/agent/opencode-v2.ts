@@ -437,6 +437,9 @@ export function createOpencodeV2Setup(options: OpencodeV2SetupOptions = {}): (ct
             const req = e.request as Request | undefined;
             if (req === undefined || typeof req.clone !== "function" || typeof req.headers?.get !== "function") return;
             if (req.headers.get(INCREMENTAL_TURN_MARKER_HEADER) !== null) return;
+            // Google Interactions bodies carry an `input` array and would be
+            // mis-detected as the responses wire; that dialect has no envelope.
+            if (typeof req.url === "string" && /\/interactions(?::createPerUserQuota)?(?:\?|$)/.test(req.url)) return;
             let text: string;
             try {
                 text = await req.clone().text();

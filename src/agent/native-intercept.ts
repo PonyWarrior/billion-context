@@ -274,7 +274,7 @@ function noteSignedDirect(url: string, scheme: string, why: string): void {
 // traffic: the interceptor forwarded them straight to the upstream, so the
 // session never reached the proxy (no window resolution, no compression, and
 // `acp_status` reporting "unknown plugin conversation") (#5593).
-const MODEL_API_SUFFIX = /(?:^|\/)(?:v\d+\/)?(?:messages|chat\/completions|completions|responses|conversations)\/?$|(?:^|\/)models\/[^:?]+:(?:streamGenerateContent|generateContent|countTokens)$|(?:^|\/)v1internal:(?:streamGenerateContent|generateContent|countTokens)$/;
+const MODEL_API_SUFFIX = /(?:^|\/)(?:v\d+\/)?(?:messages|chat\/completions|completions|responses|conversations)\/?$|(?:^|\/)models\/[^:?]+:(?:streamGenerateContent|generateContent|countTokens)$|(?:^|\/)v1internal:(?:streamGenerateContent|generateContent|countTokens)$|(?:^|\/)interactions(?::createPerUserQuota)?$/;
 
 // #1295: declared custom-wire endpoints (src/model-endpoints.ts) — the SAME
 // config source the proxy classifier reads, so client claim and proxy

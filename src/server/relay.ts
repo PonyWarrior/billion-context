@@ -47,7 +47,7 @@ import { pickAdapter, runCompressLoop } from "../loop/index.js";
 import { ABSORB_INSTRUCTION_MARKER, containsToolCallXmlFragment } from "../loop/tag-echo-filter.js";
 import { dumpsDir } from "../paths.js";
 import { noteKnownAttachmentIds } from "../phantom-attachment.js";
-import { pipePluginChatWithStrip, pipePluginJson, pipePluginJsonlWithStrip, pipePluginResponsesWithStrip, type UpstreamMeta } from "../plugin.js";
+import { applyUsageSample, pipePluginChatWithStrip, pipePluginJson, pipePluginJsonlWithStrip, pipePluginResponsesWithStrip, type UpstreamMeta } from "../plugin.js";
 import { extractWsOversizeError } from "../responses-ws.js";
 import { describeCoreTextDuplication, formatForwardFieldSizes, estimateCoreMessages, estimateCoreMessagesUpperBytes } from "../preflight.js";
 import { reasoningGuardEngages, runReasoningGuard } from "../reasoning-guard.js";
@@ -57,6 +57,7 @@ import { adoptContentStore, ccrLoopConfig, commitRetrievalNotes, commitRetrieval
 import { emitStreamError } from "../stream-error.js";
 import { rewriteGoogleJsonResponseAsync } from "../stream-google.js";
 import { v1UnwrapStream, wrapV1Internal, wrapV1ResponseJson, wrapV1SseFrame } from "../v1internal.js";
+import { isInteractionsMeta, pipeInteractionsVerbatim } from "../google-interactions.js";
 import { rewriteOpenaiJsonResponseAsync } from "../stream-openai.js";
 import { rewriteResponsesJsonResponseAsync } from "../stream-responses.js";
 import { observeResponsesTerminalState } from "../stream-terminal.js";
@@ -2228,6 +2229,23 @@ const reply = prepared && !prepared.sidePassthrough ? createHandoffReply(prepare
     // the next nudge decision) keeps tracking reality. The one exception: the
     // opt-in #371 fake-completion backstop buffers + retries first, same as
     // proxy mode (#473).
+    // Google Interactions dialect: the client reads its own event stream, so the
+    // response goes back byte-verbatim; only usage is read off it.
+    if (prepared !== null && isInteractionsMeta(v1Meta)) {
+        try {
+            if (upstream.body) {
+                await pipeInteractionsVerbatim(upstream.body as ReadableStream<Uint8Array>, res, (usage) => {
+                    applyUsageSample(prepared.session, usage, "google", targetOrigin);
+                    markDirty(prepared.session);
+                });
+            } else if (!res.writableEnded) {
+                res.end();
+            }
+        } finally {
+            clearUpstreamTimer();
+        }
+        return;
+    }
     if (prepared?.pluginMode) {
         // m00885 provenance gate: the request body is where the kernel
         // injects its "[ACP absorb]" instruction, so only an absorb-instructed

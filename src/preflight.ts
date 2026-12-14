@@ -39,6 +39,7 @@ export { describeExternalSummaryFailure };
 import type { ResolvedKernelConfig } from "./compress-settings.js";
 import { newExternalCallId } from "./external-summary-marker.js";
 import { wrapV1Internal } from "./v1internal.js";
+import { interactionsResponseToGoogleJson, isInteractionsMeta } from "./google-interactions.js";
 
 // #247: proactive pre-forward compression. When the session's real context
 // (previous turn's upstream input_tokens) exceeds the current model's window
@@ -1664,7 +1665,8 @@ function wrapV1SummaryPayload(payload: Record<string, unknown>, meta: Record<str
 async function requestSummary(deps: PreflightDeps, system: string, content: string, stream: boolean, includeMaxOutputTokens: boolean): Promise<SummaryOutcome> {
     const rawPayload = summaryPayload(deps.protocol, deps.model, system, content, stream, includeMaxOutputTokens, safeHost(deps.url), deps.config.modelContextLimit, deps.billingBlock, isCodexClient(deps.headers));
     const wirePayload = deps.v1Meta ? wrapV1SummaryPayload(rawPayload, deps.v1Meta) : rawPayload;
-    const text = await requestSummaryBody(deps, JSON.stringify(wirePayload), stream);
+    const wireText = await requestSummaryBody(deps, JSON.stringify(wirePayload), stream);
+    const text = isInteractionsMeta(deps.v1Meta) ? interactionsResponseToGoogleJson(wireText) : wireText;
     let json: unknown;
     try {
         json = JSON.parse(text);

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { defaultConfig, defaultPrompts } from "acp-kernel";
+import { defaultConfig, defaultPrompts, validateConfig } from "acp-kernel";
 import {
     mergeCompress,
     resolveCompress,
@@ -9,7 +9,7 @@ import {
     resolveContextLimitValue,
     resolveCompressPrompts,
 } from "../src/compress-settings.ts";
-import { parseCompressSettings, parseRouteEntry, type ProviderRoutes } from "../src/config.ts";
+import { lookupContextLimit, parseCompressSettings, parseRouteEntry, type ProviderRoutes } from "../src/config.ts";
 import { resolveOutputHeadroomCap } from "../src/util.ts";
 
 test("mergeCompress: model beats provider beats global, per field", () => {
@@ -393,4 +393,19 @@ test("applyCompressSettings: maps tierNudgeTokens onto kernel nudge.tierGrowthTo
     const absent = applyCompressSettings(base, 200000, {});
     assert.equal(absent.nudge.tierGrowthTokens, undefined);
     assert.equal(base.nudge.tierGrowthTokens, undefined, "base config not mutated");
+});
+
+test("applyCompressSettings: clamps nudge.minContextLimitPct when maxContextLimit is lower", () => {
+    const base = defaultConfig(1_048_576);
+    const out = applyCompressSettings(base, 1_048_576, { maxContextLimit: "20%" });
+    assert.equal(out.nudge.maxContextLimitPct, 0.2);
+    assert.equal(out.nudge.minContextLimitPct, 0.2);
+    assert.deepEqual(validateConfig(out), []);
+    assert.equal(base.nudge.minContextLimitPct, 0.45, "base config not mutated");
+});
+
+test("lookupContextLimit: recognizes gemini-4 family models as 1M (1_048_576)", () => {
+    assert.equal(lookupContextLimit("gemini-4-hydrogen-tiered-high"), 1_048_576);
+    assert.equal(lookupContextLimit("gemini-4-neon-medium"), 1_048_576);
+    assert.equal(lookupContextLimit("google/gemini-4-neon"), 1_048_576);
 });

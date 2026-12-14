@@ -353,7 +353,12 @@ export function resolveAbsorbSettings(s: CompressSettings["absorb"]): AbsorbConf
 export function applyCompressSettings(base: Config, limit: number, s: CompressSettings, recipes: Record<string, NamedProviderRecipe> = {}): ResolvedKernelConfig {
     const nudge = { ...base.nudge };
     const truncate = { ...base.truncate };
-    if (s.maxContextLimit !== undefined) nudge.maxContextLimitPct = parsePercent(s.maxContextLimit);
+    if (s.maxContextLimit !== undefined) {
+        nudge.maxContextLimitPct = parsePercent(s.maxContextLimit);
+        if (nudge.minContextLimitPct > nudge.maxContextLimitPct) {
+            nudge.minContextLimitPct = nudge.maxContextLimitPct;
+        }
+    }
     if (s.emergencyThresholdPercent !== undefined) {
         const pct = parsePercent(s.emergencyThresholdPercent);
         nudge.emergencyThresholdPct = pct;

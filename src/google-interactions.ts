@@ -171,8 +171,11 @@ function stepsToContents(input: unknown[]): Obj[] {
     return contents;
 }
 
+const isSystemInput = (v: unknown): boolean => isObj(v) && v.type === "system_input";
+const bridgeModel = (): Obj => ({ type: "model_output", content: [{ type: "text", text: "\u2026" }] });
+const bridgeUser = (): Obj => ({ type: "user_input", content: [{ type: "text", text: "Continue." }] });
+
 function contentsToSteps(contents: unknown[]): unknown[] {
-    const results: unknown[] = [];
     const steps: unknown[] = [];
     for (const content of contents) {
         if (!isObj(content) || !Array.isArray(content.parts)) continue;
@@ -180,15 +183,29 @@ function contentsToSteps(contents: unknown[]): unknown[] {
         // A user run's function results lead: the google lane orders plain text
         // BEFORE functionResponse parts (#3159), but a user_input between a
         // function_call and its function_result is not a valid step sequence.
-        const lead = steps.length;
+        // system_input steps are collected separately because googleToCore puts
+        // leading non-text parts into `leftover` AFTER text parts, whereas the
+        // Interactions API requires system_input directly before user_input and
+        // never in the same turn as function_result.
+        const results: unknown[] = [];
+        const sysInputs: unknown[] = [];
+        const body: unknown[] = [];
         let open: unknown[] | undefined;
         for (const part of content.parts as unknown[]) {
             if (!isObj(part)) continue;
-            if ("ixStep" in part) { open = undefined; steps.push(part.ixStep); continue; }
+            if ("ixStep" in part) {
+                if (!model && isSystemInput(part.ixStep)) {
+                    sysInputs.push(part.ixStep);
+                } else {
+                    open = undefined;
+                    body.push(part.ixStep);
+                }
+                continue;
+            }
             const fc = part.functionCall;
             if (isObj(fc)) {
                 open = undefined;
-                steps.push({
+                body.push({
                     type: "function_call",
                     ...(typeof fc.id === "string" ? { id: fc.id } : {}),
                     name: fc.name,
@@ -222,7 +239,7 @@ function contentsToSteps(contents: unknown[]): unknown[] {
                 const summary = "ixSummary" in part && summaryText(part.ixSummary) === part.text
                     ? part.ixSummary ?? undefined
                     : [{ type: "text", text: part.text }];
-                steps.push({
+                body.push({
                     type: "thought",
                     ...(typeof part.thoughtSignature === "string" ? { signature: part.thoughtSignature } : {}),
                     ...(summary !== undefined ? { summary } : {}),
@@ -233,11 +250,23 @@ function contentsToSteps(contents: unknown[]): unknown[] {
             if (p === undefined) continue;
             if (open === undefined || part.ixStart === true) {
                 open = [];
-                steps.push({ type: model ? "model_output" : "user_input", content: open });
+                body.push({ type: model ? "model_output" : "user_input", content: open });
             }
             open.push(p);
         }
-        if (results.length > 0) steps.splice(lead, 0, ...results.splice(0));
+        if (results.length > 0) steps.push(...results);
+        if (sysInputs.length > 0) {
+            const prev = steps.at(-1);
+            if (isObj(prev) && prev.type === "function_result") steps.push(bridgeModel());
+            for (let i = 0; i < sysInputs.length; i++) {
+                steps.push(sysInputs[i]);
+                if (i < sysInputs.length - 1) steps.push(bridgeUser(), bridgeModel());
+            }
+            if (body.length === 0 || !isObj(body[0]) || body[0].type !== "user_input") {
+                steps.push(bridgeUser());
+            }
+        }
+        if (body.length > 0) steps.push(...body);
     }
     return steps;
 }

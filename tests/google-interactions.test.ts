@@ -123,6 +123,58 @@ test("interactions: signatures and tool pairing survive the kernel codec", () =>
     assert.equal(rebuilt.store, false);
 });
 
+test("interactions: system_input stays directly before user_input and never with function_result", () => {
+    const assertSystemInputValid = (steps: Record<string, unknown>[], label: string): void => {
+        for (let i = 0; i < steps.length; i++) {
+            if (steps[i]!.type !== "system_input") continue;
+            assert.equal(steps[i + 1]?.type, "user_input", `${label}: system_input at ${i} must come directly before user_input (got ${String(steps[i + 1]?.type)})`);
+            assert.notEqual(steps[i - 1]?.type, "function_result", `${label}: system_input at ${i} must not follow function_result`);
+        }
+    };
+
+    // 1. Standard system_input + user_input AND OpenCode's Vt sequence after tool result.
+    const sys1 = { type: "system_input", content: [{ type: "text", text: "Catalog changed." }], removed_tools: [{ type: "function", name: "tui" }] };
+    const sys2 = { type: "system_input", content: [{ type: "text", text: "New tools added." }] };
+    const body = requestBody([
+        sys1,
+        { type: "user_input", content: [{ type: "text", text: "hello" }] },
+        { type: "function_call", id: "c1", name: "read", arguments: { path: "a" }, signature: SIG_CALL },
+        { type: "function_result", call_id: "c1", name: "read", result: [{ type: "text", text: "ok" }] },
+        { type: "model_output", content: [{ type: "text", text: "\u2026" }] },
+        sys2,
+        { type: "user_input", content: [{ type: "text", text: "Continue." }] },
+    ]);
+    const { inner, meta } = unwrapInteractions(body);
+    const { msgs } = googleToCore(inner as GoogleRequestBody);
+    const rebuilt = wrapInteractions({ ...inner, contents: coreToGoogle(msgs) }, meta);
+    const steps = rebuilt.input as Record<string, unknown>[];
+    assertSystemInputValid(steps, "normal kernel round-trip");
+    assert.equal(JSON.stringify(steps), JSON.stringify(body.input), "system_input round-trips in exact position");
+
+    // 2. Folded bridge: function_result + system_input + user_input in the same user content.
+    const merged = wrapInteractions({
+        ...inner,
+        contents: [
+            { role: "model", parts: [{ functionCall: { id: "c1", name: "read", args: {} }, thoughtSignature: SIG_CALL }] },
+            { role: "user", parts: [{ functionResponse: { id: "c1", name: "read", response: { output: "ok" } } }, { text: "after", ixStart: true }, { ixStep: sys1 }] },
+        ],
+    }, meta);
+    const mergedSteps = merged.input as Record<string, unknown>[];
+    assertSystemInputValid(mergedSteps, "merged with function_result");
+    assert.deepEqual(mergedSteps.map((s) => s.type), ["function_call", "function_result", "model_output", "system_input", "user_input"]);
+
+    // 3. Orphaned system_input (no user_input) and adjacent system_inputs.
+    const multi = wrapInteractions({
+        ...inner,
+        contents: [
+            { role: "user", parts: [{ ixStep: sys1 }, { ixStep: sys2 }] },
+        ],
+    }, meta);
+    const multiSteps = multi.input as Record<string, unknown>[];
+    assertSystemInputValid(multiSteps, "two adjacent system_inputs with no user_input");
+    assert.deepEqual(multiSteps.map((s) => s.type), ["system_input", "user_input", "model_output", "system_input", "user_input"]);
+});
+
 test("interactions: usage and summary-text extraction", () => {
     assert.deepEqual(
         interactionsUsage({ event_type: "interaction.completed", interaction: { id: "ix", status: "completed", usage: { total_input_tokens: 1200, total_cached_tokens: 800, total_output_tokens: 40, total_thought_tokens: 10, total_tokens: 1250 } } }),

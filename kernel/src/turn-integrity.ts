@@ -1,5 +1,44 @@
 import type { CoreMessage } from "./types.js";
 
+/**
+ * True when an assistant message carries a cryptographic thought/thinking
+ * signature on any of its wire carriers (`googleThoughtSignature`,
+ * `thinkingSignature`, or a raw Google part carrying `thoughtSignature`).
+ *
+ * Read structurally (same pattern as hide-consumed.ts #8122 and protected.ts)
+ * so the kernel stays free of wire-codec imports.
+ */
+export function hasThoughtSignature(msg: CoreMessage): boolean {
+  if (msg.role !== "assistant") return false;
+  const carrier = msg as CoreMessage & {
+    googleThoughtSignature?: unknown;
+    thinkingSignature?: unknown;
+    rawGoogleParts?: unknown;
+  };
+  if (
+    (typeof carrier.googleThoughtSignature === "string" &&
+      carrier.googleThoughtSignature.length > 0) ||
+    (typeof carrier.thinkingSignature === "string" &&
+      carrier.thinkingSignature.length > 0)
+  ) {
+    return true;
+  }
+  if (Array.isArray(carrier.rawGoogleParts)) {
+    for (const part of carrier.rawGoogleParts) {
+      if (
+        part &&
+        typeof part === "object" &&
+        typeof (part as { thoughtSignature?: unknown }).thoughtSignature ===
+          "string" &&
+        (part as { thoughtSignature: string }).thoughtSignature.length > 0
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function isAssistantAct(msg: CoreMessage): boolean {
   return (
     msg.role === "assistant" &&
@@ -123,6 +162,7 @@ export interface IntegrityWithdrawals {
  *  (single-call paths keep the legacy behavior). */
 export interface IntegrityPre {
   reasoningIds: Set<string>;
+  signedIds: Set<string>;
   callIds: Set<string>;
   /** The tool-call messages themselves (id present) — the fixed-point pair
    *  loop iterates these instead of re-scanning ALL messages per pass. */
@@ -135,6 +175,7 @@ export interface IntegrityPre {
 /** One-pass build of {@link IntegrityPre} for a message array. */
 export function buildIntegrityPre(messages: CoreMessage[]): IntegrityPre {
   const reasoningIds = new Set<string>();
+  const signedIds = new Set<string>();
   const callIds = new Set<string>();
   const callMessages: CoreMessage[] = [];
   const callIdByMessageId = new Map<string, string>();
@@ -142,6 +183,7 @@ export function buildIntegrityPre(messages: CoreMessage[]): IntegrityPre {
   for (const m of messages) {
     if (!m.id) continue;
     if (m.contentType === "reasoning") reasoningIds.add(m.id);
+    if (hasThoughtSignature(m)) signedIds.add(m.id);
     if (m.role === "assistant" && m.contentType === "tool-call") {
       callIds.add(m.id);
       callMessages.push(m);
@@ -157,6 +199,7 @@ export function buildIntegrityPre(messages: CoreMessage[]): IntegrityPre {
   }
   return {
     reasoningIds,
+    signedIds,
     callIds,
     callMessages,
     callIdByMessageId,
@@ -174,6 +217,13 @@ export function buildIntegrityPre(messages: CoreMessage[]): IntegrityPre {
  *     withdrawn wholesale (all members stay visible).
  *   - INV2 — a tool-call and its tool-result are one exchange: a pair the fold
  *     would split is withdrawn together.
+ *   - INV3 — a kept unsigned assistant tool-call must keep its turn's thought
+ *     signature anchor (Gemini signs only the first functionCall part of a
+ *     parallel-call model turn; folding that signed anchor while an unsigned
+ *     sibling call stays visible leaves the surviving model turn starting at an
+ *     unsigned functionCall and triggers HTTP 400 "Function call is missing a
+ *     thought_signature"). Withdraw the turn wholesale so the anchor and its
+ *     siblings fold together once the whole turn is eligible.
  *
  * The two invariants feed each other. Withdrawing a call for INV2 leaves a turn
  * whose reasoning still folds while its call now stays visible — exactly the
@@ -208,6 +258,7 @@ export function computeIntegrityWithdrawals(
 
   const built = pre ?? buildIntegrityPre(messages);
   const reasoningIds = built.reasoningIds;
+  const signedIds = built.signedIds;
   const callIds = built.callIds;
   const callIdByMessageId = built.callIdByMessageId;
   const resultIdByCallId = built.resultIdByCallId;
@@ -222,14 +273,28 @@ export function computeIntegrityWithdrawals(
       const foldHasReasoning = group.some(
         (id) => remaining.has(id) && reasoningIds.has(id),
       );
-      if (!foldHasReasoning) continue;
-      const keptHasCall = group.some(
-        (id) =>
-          !remaining.has(id) &&
-          callIds.has(id) &&
-          !invisibleIds?.has(id),
+      const foldHasSigned = group.some(
+        (id) => remaining.has(id) && signedIds.has(id),
       );
-      if (!keptHasCall) continue;
+      if (!foldHasReasoning && !foldHasSigned) continue;
+      const brokenByReasoning =
+        foldHasReasoning &&
+        group.some(
+          (id) =>
+            !remaining.has(id) &&
+            callIds.has(id) &&
+            !invisibleIds?.has(id),
+        );
+      const brokenBySignature =
+        foldHasSigned &&
+        group.some(
+          (id) =>
+            !remaining.has(id) &&
+            callIds.has(id) &&
+            !signedIds.has(id) &&
+            !invisibleIds?.has(id),
+        );
+      if (!brokenByReasoning && !brokenBySignature) continue;
       handledTurns.add(g);
       for (const id of group) {
         remaining.delete(id);

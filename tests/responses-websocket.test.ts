@@ -35,6 +35,15 @@ process.env.XDG_CACHE_HOME = testHome;
 
 const user = (text: string): Item => ({ type: "message", role: "user", content: [{ type: "input_text", text }] });
 
+// #8523: the responses lane tags tool-result text views (render strategy
+// "text-plus-tool-result"), so wire outputs carry the injected acp tag line.
+// These survival tests assert the RESULT survives folds/continuations — strip
+// exactly one leading injected tag before the exact comparison (hex escapes
+// per KDD #2, same idiom as the ref probe in the fold test below). Double or
+// corrupted tags still fail the comparison.
+const stripLeadingAcpTag = (value: unknown): unknown =>
+    typeof value === "string" ? value.replace(/^\x3cacp\s[^\x3e]*\x3em\d+\x3c\/acp\x3e\n?/, "") : value;
+
 test("WS history: expand deltas, exact-prefix continuation, and reset after a fold", () => {
     const history = new ResponsesWsHistory();
     const first = { model: "m", input: [user("old")] };
@@ -48,6 +57,28 @@ test("WS history: expand deltas, exact-prefix continuation, and reset after a fo
     assert.throws(() => history.expand({ type: "response.create", previous_response_id: "unknown", input: [] }), /previous_response_not_found/);
     history.commit(next, { id: "failed", status: "failed", output: [] });
     assert.throws(() => history.expand({ type: "response.create", previous_response_id: "failed", input: [] }), /previous_response_not_found/);
+});
+
+test("#9293: continuation proves delta across a transport-id mismatch (server output's function_call id is absent from the client echo)", () => {
+    const history = new ResponsesWsHistory();
+    // Server output carries a function_call item WITH a transport-assigned id (fc_*).
+    const first = { model: "m", input: [user("do work")] };
+    const output = [
+        { type: "function_call", id: "fc_abc123", call_id: "call_1", name: "tool", arguments: "{}", status: "completed" },
+        { type: "message", role: "assistant", content: "done", status: "completed" },
+    ];
+    history.commit(first, { id: "resp_1", status: "completed", output });
+    // The client (pi) echoes the history back, but its run-line render of the
+    // function_call item has NO `id` — the id is transport-assigned, never echoed
+    // (#9290). comparable() normalizes it away so the prefix proof still holds and
+    // the trailing turn is provable as a delta instead of forcing a full resend.
+    const echoedFc = { ...output[0] };
+    delete echoedFc.id;
+    const next = { model: "m", input: [user("do work"), echoedFc, output[1], user("continue")] };
+    const result = history.continuation(next);
+    // baseline = [user, fc(id), assistant]; only the trailing user turn is new, and
+    // previous_response_id is the checkpoint's own (freshest) id — not a stale ledger anchor.
+    assert.deepEqual(result, { model: "m", previous_response_id: "resp_1", input: [user("continue")] });
 });
 
 test("V2 handshake: routes OAuth/API Responses sockets and stamps native identity", async () => {
@@ -821,7 +852,7 @@ test(`Responses WS: actual fold and successive tool results survive ${terminalOu
             }
             for (const [index, priorCall] of calls.entries()) {
                 assert.ok(next.full.some(item => item.type === "function_call" && item.call_id === priorCall.call_id), `Missing call ${index} in ${terminalOutput} continuation`);
-                assert.ok(next.full.some(item => item.type === "function_call_output" && item.call_id === priorCall.call_id && item.output === `STATUS_RESULT_${index}`), `Missing result ${index} in ${terminalOutput} continuation`);
+                assert.ok(next.full.some(item => item.type === "function_call_output" && item.call_id === priorCall.call_id && stripLeadingAcpTag(item.output) === `STATUS_RESULT_${index}`), `Missing result ${index} in ${terminalOutput} continuation`);
             }
             assert.ok(!JSON.stringify(next.full).includes("OLD-BULKY-SENTINEL"));
             assert.ok(JSON.stringify(next.full).includes("SUMMARY-WS-FOLD"));
@@ -841,7 +872,7 @@ test(`Responses WS: actual fold and successive tool results survive ${terminalOu
                 assert.equal(next.request.previous_response_id, undefined, fault);
                 for (const [i, priorCall] of calls.entries()) {
                     assert.equal(next.full.filter(item => item.type === "function_call" && item.call_id === priorCall.call_id).length, 1, fault);
-                    assert.equal(next.full.filter(item => item.type === "function_call_output" && item.call_id === priorCall.call_id && item.output === `STATUS_RESULT_${i}`).length, 1, fault);
+                    assert.equal(next.full.filter(item => item.type === "function_call_output" && item.call_id === priorCall.call_id && stripLeadingAcpTag(item.output) === `STATUS_RESULT_${i}`).length, 1, fault);
                 }
                 assert.ok(!JSON.stringify(next.full).includes("OLD-BULKY-SENTINEL"));
                 assert.ok(JSON.stringify(next.full).includes("SUMMARY-WS-FOLD"));

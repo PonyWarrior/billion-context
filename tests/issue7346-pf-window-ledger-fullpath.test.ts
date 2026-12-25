@@ -37,6 +37,17 @@ import { UnifiedStore } from "../src/storage/store.ts";
 import { _resetPluginStateForTest } from "../src/plugin.ts";
 import { _resetSessionsForTest } from "../src/session.ts";
 import { closeServers } from "./server-close-guard.ts";
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This suite exercises
+// the pf full-resend watermark prefix/ledger (#7346), not the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
+
+// This is a legacy watermark full-path test: it asserts against the `messages`
+// ledger (UnifiedStore.getMessages) under shadow storage. The egress plane
+// (default ON since #8452) makes the op log the authority and leaves the legacy
+// ledger unpopulated — driving the real proxy under it hangs the watermark path.
+// Verified: completes in ~1.5s with the plane OFF, hangs (100s+) with it ON.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 const ROLLOUT_ENV = "BILI_ROLLOUT_PLUGIN_FULL_RESEND_WATERMARK";
 const UNIFIED_ENV = "BILI_STORAGE_UNIFIED";
@@ -167,12 +178,14 @@ test("#7346 full-path: a watermark-HIT window save keeps the verified prefix in 
     const roots: string[] = [];
     const sid = "7346-fullpath-sid";
     let h0: Harness | undefined;
+    let servers: http.Server[] = [];
     try {
         process.env[ROLLOUT_ENV] = "1";
         process.env[UNIFIED_ENV] = "shadow";
         h0 = makeHarness("fullpath");
         roots.push(h0.root);
         const h = await bringUp(h0);
+        servers = [h.proxy, h0.upstream];
         const stamps = await runClient(h.origin, h.upstreamUrl, sid, scriptTurns());
         // Turn 0 is the sidecar (unstamped); turn 1 must stamp the watermark.
         assert.equal(stamps[0], null, "turn 0: side lane must not stamp");
@@ -198,12 +211,15 @@ test("#7346 full-path: a watermark-HIT window save keeps the verified prefix in 
         } finally {
             db.close();
         }
-        await closeServers([h.proxy, h0.upstream], "7346 fullpath");
     } finally {
         if (savedRollout === undefined) delete process.env[ROLLOUT_ENV];
         else process.env[ROLLOUT_ENV] = savedRollout;
         if (savedUnified === undefined) delete process.env[UNIFIED_ENV];
         else process.env[UNIFIED_ENV] = savedUnified;
+        // Always tear the servers down — even when an assertion above threw —
+        // or their listening sockets keep the event loop alive and this file
+        // hangs instead of reporting the failure.
+        await closeServers(servers, "7346 fullpath");
         // Release the shadow's index.db handle before cleanup — Windows cannot
         // unlink a directory while the SQLite file is locked (#3397 class).
         h0?.store.closeQuietly();

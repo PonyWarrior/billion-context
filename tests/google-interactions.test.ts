@@ -247,6 +247,8 @@ function proxyOptions(upstreamPort: number): ProxyOptions {
 }
 
 test("e2e interactions: plugin lane ingests, relays verbatim, credits usage, folds and rebuilds input", async () => {
+    const savedPlane = process.env.BILI_ROLLOUT_EGRESS_PLANE;
+    process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
     _setStoreForTest(new SessionStore({ enabled: false }));
     setRegistryForTest({});
     const seen: Seen[] = [];
@@ -258,7 +260,7 @@ test("e2e interactions: plugin lane ingests, relays verbatim, credits usage, fol
     const proxyPort = (proxy.address() as { port: number }).port;
     const url = `http://127.0.0.1:${proxyPort}/bili/http://127.0.0.1:${upstreamPort}/v1beta/interactions:createPerUserQuota`;
     const conv = "ses_ix_e2e_1";
-    const headers = { "content-type": "application/json", authorization: "Bearer plan-token", "x-bili-plugin": "opencode", "x-bili-plugin-conversation": conv, "x-bili-msg-ids": "a,b,c" };
+    const headers = { "content-type": "application/json", authorization: "Bearer plan-token", "x-bili-plugin": "opencode", "x-bili-plugin-conversation": conv };
     const post = async (input: unknown[], extra?: Record<string, unknown>): Promise<string> => {
         const res = await fetch(url, { method: "POST", headers, body: JSON.stringify({ ...requestBody(input), ...extra }) });
         const text = await res.text();
@@ -340,6 +342,8 @@ test("e2e interactions: plugin lane ingests, relays verbatim, credits usage, fol
         assert.equal(await res3.text(), replySse("reply 3"));
         assert.equal(seen[2]!.raw, JSON.stringify(stateful), "previous_interaction_id requests pass through untouched");
     } finally {
+        if (savedPlane === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
+        else process.env.BILI_ROLLOUT_EGRESS_PLANE = savedPlane;
         proxy.close();
         upstream.close();
         await Promise.all([once(proxy, "close"), once(upstream, "close")]);

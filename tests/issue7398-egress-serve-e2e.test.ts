@@ -36,8 +36,18 @@ function listen(server: http.Server): Promise<void> {
 const msg = (role: "user" | "assistant", i: number) =>
     ({ role, content: `${role}-message-${i} ${"x".repeat(64)}-${i}` });
 
-function buildBody(history: unknown[]): string {
-    return JSON.stringify({ model: MODEL, stream: false, messages: history });
+// #8452: an egress-on session must declare host msgids or the universal gate
+// 400s the flow write. Both arms declare the SAME index-stable ids (append-only
+// history => message i keeps id i across turns) so the served-vs-legacy byte
+// comparison below stays apples-to-apples; the assertion reads `.messages`,
+// which msgid metadata does not touch.
+function buildBody(history: unknown[], sessionName: string): string {
+    return JSON.stringify({
+        model: MODEL,
+        stream: false,
+        messages: history,
+        biliMsgIds: history.map((_, i) => `${sessionName}-id-${i}`),
+    });
 }
 
 async function runSession(
@@ -54,8 +64,10 @@ async function runSession(
                 // The server only honors opts.sessionHeader ("x-acp-session");
                 // send the session NAME as its value so session.id (and every
                 // egress-serve log line) carries it for the direction asserts.
-                headers: { "content-type": "application/json", authorization: "Bearer k", "x-acp-session": sessionName },
-                body: buildBody(turn.messages),
+                // x-bili-plugin turns on pluginMode so the declared biliMsgIds
+                // are honored (the pin gate requires pluginMode || wireNative).
+                headers: { "content-type": "application/json", authorization: "Bearer k", "x-acp-session": sessionName, "x-bili-plugin": "dsh" },
+                body: buildBody(turn.messages, sessionName),
                 signal: ctrl.signal,
             });
             const t = await res.text();
@@ -79,12 +91,15 @@ test("egress serve-from-log: served bytes == legacy bytes, text and tool alike (
     process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
     const logs: string[] = [];
     setLogCapture((_lvl, m) => { logs.push(m); });
+    let store: SessionStore | undefined;
+    let upstream: http.Server | undefined;
+    let srv: http.Server | undefined;
     try {
         setRegistryForTest({});
-        const store = new SessionStore({ dir: join(dir, "sessions"), enabled: true, debounceMs: 15 });
+        store = new SessionStore({ dir: join(dir, "sessions"), enabled: true, debounceMs: 15 });
         _setStoreForTest(store);
         const seenBodies: string[] = [];
-        const upstream = http.createServer((req, res) => {
+        upstream = http.createServer((req, res) => {
             const chunks: Buffer[] = [];
             req.on("data", (c) => chunks.push(c));
             req.on("end", () => {
@@ -111,7 +126,7 @@ test("egress serve-from-log: served bytes == legacy bytes, text and tool alike (
             autoRestartOnUpdate: false, updateTag: "latest", advisoryCheck: false, releaseNotesCheck: false,
             mitm: { enabled: false, domains: [] },
         };
-        const srv = await startServer(opts);
+        srv = await startServer(opts);
         await listen(srv);
         const base = `http://127.0.0.1:${(srv.address() as { port: number }).port}`;
 
@@ -161,13 +176,13 @@ test("egress serve-from-log: served bytes == legacy bytes, text and tool alike (
         // Both directions (#3617): the tool session IS served now (the CAS
         // body carries the toolCallId/toolName sidecars) and byte-identical.
         assert.ok(logs.some((l) => l.includes("egress-serve: served") && l.includes("serve-e2e-tool-B")), "tool session B must be served from the op-log too");
-
-        srv.closeAllConnections?.();
-        await new Promise((r) => srv.close(() => r(undefined)));
-        upstream.closeAllConnections?.();
-        await new Promise((r) => upstream.close(() => r(undefined)));
-        store.closeQuietly();
     } finally {
+        // Always tear the servers/store down — even when an assertion above
+        // threw — or their listening sockets keep the event loop alive and this
+        // file hangs instead of reporting the failure.
+        if (srv) { srv.closeAllConnections?.(); await new Promise((r) => srv.close(() => r(undefined))); }
+        if (upstream) { upstream.closeAllConnections?.(); await new Promise((r) => upstream.close(() => r(undefined))); }
+        store?.closeQuietly();
         if (savedPlane === undefined) delete process.env.BILI_ROLLOUT_EGRESS_PLANE;
         else process.env.BILI_ROLLOUT_EGRESS_PLANE = savedPlane;
         setLogCapture(null);

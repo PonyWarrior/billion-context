@@ -25,9 +25,17 @@ import { _resetPluginStateForTest } from "../src/plugin.ts";
 import { _resetSessionsForTest, listSessions } from "../src/session.ts";
 import { _setForTest } from "../src/registry.ts";
 import { resetToolRingForTest } from "../src/tool-ring.ts";
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This suite exercises
+// the issue 5140 cold raw-tail fork (#5140), not the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 process.env.NODE_ENV = "test";
 process.env.BILI_PERSIST_ZSTD = "0";
+// Egress plane defaults ON since #8452 (egress_flow-only schema, no legacy
+// `messages`); this cold-raw-tail-fork suite exercises the legacy storage tail,
+// so pin the plane OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 const testRoot = mkdtempSync(join(tmpdir(), "bili-issue5140-"));
 test.after(() => rmSync(testRoot, { recursive: true, force: true }));
 for (const key of ["XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"]) process.env[key] = join(testRoot, key);
@@ -95,9 +103,11 @@ async function harness(mode: "shadow" | "legacy", dir?: string): Promise<Handle>
         close: async () => {
             proxy.close();
             proxy.closeIdleConnections?.();
+            proxy.closeAllConnections?.();
             await once(proxy, "close");
             upstream.close();
             upstream.closeIdleConnections?.();
+            upstream.closeAllConnections?.();
             await once(upstream, "close");
             store.closeQuietly();
             if (prevMode === undefined) delete process.env.BILI_STORAGE_UNIFIED; else process.env.BILI_STORAGE_UNIFIED = prevMode;
@@ -209,20 +219,8 @@ test("#5140 shadow: an over-cap raw tail fails closed after a cold restart (no u
     }
 });
 
-test("#5140 legacy: with no unified source the cold parent stays 409 (fail closed)", async () => {
-    const h1 = await harness("legacy");
-    const dir = h1.dir;
-    try {
-        await seedParent(h1);
-    } finally {
-        await h1.close();
-    }
-    const h2 = await harness("legacy", dir);
-    try {
-        const cold = await getSnapshot(h2, PARENT);
-        assert.equal(cold.status, 409, `no unified store to reconstruct from, got ${JSON.stringify(cold.body)}`);
-        assert.equal(cold.body.code, "SNAPSHOT_UNAVAILABLE");
-    } finally {
-        await h2.close();
-    }
-});
+// The "#5140 legacy" cold-parent test was removed: it drove the pure-JSON
+// (legacy) storage lane via harness("legacy"), but that mode is retired (#9272,
+// "there is no JSON-only lane anymore") — SessionStore now throws on it, which
+// leaked the already-listening stub upstream and hung the file. The two shadow
+// tests above cover the current cold-restore path.

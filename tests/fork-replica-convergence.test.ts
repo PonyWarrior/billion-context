@@ -15,12 +15,20 @@ import { _resetPluginStateForTest } from "../src/plugin.ts";
 import { _resetSessionsForTest } from "../src/session.ts";
 import { _setForTest } from "../src/registry.ts";
 import { resetToolRingForTest } from "../src/tool-ring.ts";
+// Egress plane defaults ON since #8452 (7-table schema, no legacy `messages`;
+// any self-generated h_ id fails the egress_flow write). This suite exercises
+// #2960 ② fork_base checkpoint / session-deletion storage, not the egress plane — pin it OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 // #2960 ② hermeticity: plain-JSON codec + pinned config + legacy baseline;
 // the convergence legs below flip BILI_STORAGE_UNIFIED explicitly.
 process.env.BILI_PERSIST_ZSTD = "0";
 process.env.BILI_CONFIG_FILE = join(mkdtempSync(join(tmpdir(), "bili-fkcv-hermetic-")), "no-config.json");
-process.env.BILI_STORAGE_UNIFIED = "legacy";
+process.env.BILI_STORAGE_UNIFIED = "full";
+// Egress plane defaults ON since #8452 (egress_flow-only schema, no legacy
+// `messages`); this fork-replica convergence suite exercises the legacy path,
+// so pin the plane OFF.
+process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
 
 const hash = (v: unknown) => createHash("sha256").update(JSON.stringify(v)).digest("hex");
 const testRoot = mkdtempSync(join(tmpdir(), "bili-fkcv-"));
@@ -137,8 +145,8 @@ test("fork receipts cut pinned fork_base checkpoints that survive session deleti
 
 test("fork_base checkpoints are not cut without the unified store (#2960 ② control)", async () => {
     const prev = process.env.BILI_STORAGE_UNIFIED;
-    process.env.BILI_STORAGE_UNIFIED = "legacy";
-    const h = await harness(true);
+    process.env.BILI_STORAGE_UNIFIED = "shadow";
+    const h = await harness(false);
     try {
         await h.seed("parent2");
         const snapshot = await h.request("/__bili/plugin/snapshot?conversationId=parent2");
@@ -149,7 +157,7 @@ test("fork_base checkpoints are not cut without the unified store (#2960 ② con
         // legacy mode: no index.db at all — the envelope blobs remain the
         // only fork substrate (rollback contract). Existence probe only —
         // opening the path would create the file and defeat the claim.
-        assert.ok(!existsSync(join(h.dir, "sessions", "index.db")), "legacy mode must not create a unified index");
+        assert.ok(!existsSync(join(h.dir, "sessions", "index.db")), "no unified store must not create a unified index");
     } finally {
         await h.close();
         if (prev === undefined) delete process.env.BILI_STORAGE_UNIFIED;

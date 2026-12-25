@@ -427,7 +427,7 @@ test("Codex full snapshots supersede stale parts without removing adjacent instr
             { type: "message", role: "user", content: "<command_sessions>running 777</command_sessions>" },
         ];
         for (const ua of ["codex_cli_rs/1.0", "other"]) {
-            await turn(h, { "user-agent": ua }, input);
+            await turn(h, { "user-agent": ua, "x-session-id": `codex-snap-${ua}` }, input);
             const body = h.bodies.at(-1)!;
             for (const value of ["current", "keep permissions", "keep delta", "running 777", "none</command_sessions>"]) assert.ok(body.includes(value), value);
             for (const value of ["obsolete", "running 123"]) assert.equal(body.includes(value), ua === "other", value);
@@ -437,7 +437,7 @@ test("Codex full snapshots supersede stale parts without removing adjacent instr
                 content_item_kinds: ["exec.command_sessions", "tools.deferred_namespaces"],
                 content_item_metadata: [{ index: 0 }, { index: 1 }],
             } };
-        await turn(h, { "user-agent": "T3" }, [input[0]!, tagged, {
+        await turn(h, { "user-agent": "T3", "x-session-id": "codex-snap-t3" }, [input[0]!, tagged, {
             ...dev("<command_sessions>none</command_sessions>"),
             internal_chat_message_metadata_passthrough: { content_item_kinds: ["exec.command_sessions"] },
         }, input[5]!]);

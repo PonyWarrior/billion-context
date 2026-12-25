@@ -464,7 +464,7 @@ export function dshLedgerFloorTokens(metadata: Record<string, unknown> | undefin
 // those breakdown fields keep the pre-fix semantics (legacy fallback).
 export function emergencyNudge(nudge: NudgeDecision | null | undefined, escalationPct: number = EMERGENCY_NUDGE_ESCALATION_PCT, minCompressRange: number = 0): boolean {
     if (!nudge || nudge.shouldInject) return false;
-    if (nudge.contextUsage < escalationPct) return false;
+    if (nudge.breakdown?.belowTokenTarget || nudge.contextUsage < escalationPct) return false;
     // Phantom-pressure guard mirror: the kernel already deferred the pressure
     // band because the meter was estimate-grade (no billing sample this
     // cycle) — this early-advertising arm must not re-arm against the same

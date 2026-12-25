@@ -22,8 +22,9 @@ import { existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve as resolvePath } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { blockContentSnapshot, markDirty, preCompactionArchiveOf, peekSession, findSessionByCanonicalId, type Session } from "./session.js";
+import { checkpointSnapshot, blockContentSnapshot, markDirty, preCompactionArchiveOf, peekSession, findSessionByCanonicalId, type Session } from "./session.js";
 import { getStore } from "./persist.js";
+import { sharedBlocks } from "./t3-history.js";
 import { ccrEnabled, contentStoreOf } from "./store.js";
 import { safePrefix } from "./text-safe.js";
 import { decompressTmpCap as knobDecompressTmpCap } from "./knobs.js";
@@ -169,6 +170,26 @@ function hasRangeArgs(args: Record<string, unknown>): boolean {
     return start !== "" || end !== "";
 }
 
+function exportBlock(args: Record<string, unknown>, ctx: ProxyToolCtx, header: string, body: string): ProxyToolResult | null {
+    const blockId = String(args.blockId).trim();
+    const toFileOut = toFilePointer(args, ctx, header, body);
+    if (toFileOut !== null) return toFileOut;
+    const safeBlockId = blockId.replace(/[^a-zA-Z0-9_-]/g, "-");
+    const outPath = body.length > 10000 ? join(tmpdir(), `acp-decompress-${safeBlockId}-${randomUUID()}.txt`) : null;
+    if (outPath) {
+        try {
+            mkdirSync(dirname(outPath), { recursive: true });
+            writeFileSync(outPath, body, { encoding: "utf8", mode: 0o600, flag: "wx" });
+            trackedTempFiles.push({ path: outPath, mtimeMs: Date.now() });
+            reapTempFiles();
+            return toolOk(`${header}\nContent (${body.length} chars) written to: ${outPath}\nUse the read tool to access it.`);
+        } catch (e) {
+            return exportFailureReceipt(outPath, e, body);
+        }
+    }
+    return null;
+}
+
 export function resolveDecompress(
     args: Record<string, unknown>,
     ctx: ProxyToolCtx,
@@ -194,6 +215,23 @@ export function resolveDecompress(
         return toolFail("[decompress FAILED: blockId is required]");
     }
     const blockId = rawBlockId.trim();
+    if (blockId.startsWith("t3-")) {
+        const shared = sharedBlocks(ctx.session).find(b => b.id === blockId);
+        if (!shared) return toolFail("[decompress FAILED: unknown block in this T3 thread]");
+        if (hasRangeArgs(args)) return toolFail("[decompress FAILED: use the whole shared block ID without provider-local message refs]");
+        const cached = shared.snapshot;
+        const view = args.full === true || args.full === "true" ? cached?.full : cached?.one ?? cached?.full;
+        const header = `[Block ${blockId} from earlier T3 history, read-only${view?.count ? "" : ", summary only"}]`;
+        const body = view?.text || shared.summary;
+        return exportBlock(args, ctx, header, body) ?? toolOk(`${header}\n${body}`);
+    }
+    const snapshot = checkpointSnapshot(ctx.session, blockId);
+    if (snapshot) {
+        if (hasRangeArgs(args)) return toolFail("[decompress FAILED: checkpoint refs retired. Request the whole block by blockId.]");
+        const view = args.full === true || args.full === "true" ? snapshot.full : snapshot.one ?? snapshot.full;
+        const header = `[Block ${blockId} before native checkpoint — ${view.count} item(s), read-only]`;
+        return exportBlock(args, ctx, header, view.text) ?? toolOk(`${header}\n${view.text}`);
+    }
     const block = ctx.core.decompress(blockId, ctx.session.state);
     if (!block) {
         // Removed-from-state blocks (the #2695 reap path, or a future archive
@@ -245,21 +283,8 @@ export function resolveDecompress(
     }
 
     const header = `[Block ${blockId} content — ${count} item(s)${full ? ", full" : ""}]`;
-    const toFileOut = toFilePointer(args, ctx, header, body);
-    if (toFileOut !== null) return toFileOut;
-    const safeBlockId = blockId.replace(/[^a-zA-Z0-9_-]/g, "-");
-    const outPath = body.length > 10000 ? join(tmpdir(), `acp-decompress-${safeBlockId}-${randomUUID()}.txt`) : null;
-    if (outPath) {
-        try {
-            mkdirSync(dirname(outPath), { recursive: true });
-            writeFileSync(outPath, body, { encoding: "utf8", mode: 0o600, flag: "wx" });
-            trackedTempFiles.push({ path: outPath, mtimeMs: Date.now() });
-            reapTempFiles();
-            return toolOk(`${header}\nContent (${body.length} chars) written to: ${outPath}\nUse the read tool to access it.`);
-        } catch (e) {
-            return exportFailureReceipt(outPath, e, body);
-        }
-    }
+    const exported = exportBlock(args, ctx, header, body);
+    if (exported) return exported;
     // #398/#403 + #1294 P2 wiring (dedup of #1316 × #1298): a successful INLINE
     // whole-block restore hands the block's re-summarization material back to
     // the model via this tool result, and the client keeps tool results in its
@@ -817,7 +842,7 @@ function narrowingHint(terms: string[], returned: CompressionBlock[], ranked: Co
  *  block's content is reachable today only via decompress; search pretended
  *  it did not exist). Providers are an enhancement: failures degrade to
  *  summary-only search, never fail the tool call. */
-type OriginalTextProvider = () => Array<{ blockId: string; text: string }>;
+type OriginalTextProvider = () => Array<{ blockId: string; text: string; checkpoint?: boolean; summary?: string }>;
 
 // Strip rendered acp ref tags from folded originals before indexing: the
 // wrapper (`tokens="506" type="text"`) is protocol chrome, not content —
@@ -829,12 +854,18 @@ function stripAcpTags(text: string): string {
     return text.replace(ACP_TAG_RE, "$1");
 }
 
-function originalTextsOf(session: Session): OriginalTextProvider {
+function originalTextsOf(session: Session, includeCheckpoints = false): OriginalTextProvider {
     return () => {
-        const out: Array<{ blockId: string; text: string }> = [];
+        const out: ReturnType<OriginalTextProvider> = [];
         for (const [blockId, content] of session.blockContents) {
+            const archived = includeCheckpoints && checkpointSnapshot(session, blockId) ? preCompactionArchiveOf(session)[blockId] : undefined;
             const text = content?.full?.text;
-            if (typeof text === "string" && text.length > 0) out.push({ blockId, text: stripAcpTags(text) });
+            if (typeof text === "string" && text.length > 0) out.push({ blockId, text: stripAcpTags(text), checkpoint: !!archived, summary: archived?.summary });
+        }
+        if (includeCheckpoints) {
+            for (const b of sharedBlocks(session)) {
+                out.push({ blockId: b.id, text: stripAcpTags(b.snapshot?.full.text || b.summary), checkpoint: true, summary: b.summary });
+            }
         }
         return out;
     };
@@ -890,12 +921,12 @@ export function executeSearchContext(
     const origHits: Array<{ r: SearchResult; spanText: string | null; count: number }> = [];
     if (originals) {
         try {
-            const entries = originals().filter((e) => blockById.has(e.blockId) && e.text.length > 0);
+            const entries = originals().filter((e) => (e.checkpoint || blockById.has(e.blockId)) && e.text.length > 0);
             if (entries.length > 0) {
                 const docs = entries.map((e): SearchDoc => ({
                     kind: "block",
                     ref: `${e.blockId}!orig`,
-                    text: e.text,
+                    text: e.summary ? e.summary + "\n" + e.text : e.text,
                     title: `original content of ${e.blockId}`,
                     blockId: e.blockId,
                     tier: blockById.get(e.blockId)?.tier ?? 1,
@@ -906,8 +937,7 @@ export function executeSearchContext(
                 for (const r of searchBlocks(docs, query, { limit: entries.length, algorithm: "substring", minScore: 1e-9 })) {
                     if (!r.blockId || already.has(r.blockId)) continue;
                     const block = blockById.get(r.blockId);
-                    if (!block) continue;
-                    const span = coveredRefSpan(state, block);
+                    const span = block ? coveredRefSpan(state, block) : null;
                     origHits.push({ r, spanText: span?.text ?? null, count: span?.count ?? 0 });
                     if (origHits.length >= limit) break;
                 }
@@ -936,7 +966,7 @@ export function executeSearchContext(
         return `${b.blockId} (T${b.tier}) "${topic}"${spanNote}${inactiveNote}\n  ${preview}`;
     });
     const origLines = origHits.map(({ r, spanText, count }) =>
-        `${r.blockId} (original text, not in any summary)${spanText ? ` [${spanText}${count ? ` · ${count} msgs` : ""}]` : ""}\n  ${r.preview}`
+        `${r.blockId} (${r.blockId?.startsWith("t3-") ? "shared T3 history, use full block ID" : "original text, not in any summary"})${spanText ? ` [${spanText}${count ? ` · ${count} msgs` : ""}]` : ""}\n  ${r.preview}`
     );
     let steering = "";
     if (scored && plan && !foreignSessionId && blocks.length > 0) {
@@ -985,7 +1015,7 @@ export function executeSearchContextTarget(
     // #4154: wherever a Session object backs the state being searched, its
     // blockContents (resident or lazy-reloaded from the store) feeds the
     // folded-original-text corpus.
-    const ownOriginals = ctx ? originalTextsOf(ctx.session) : undefined;
+    const ownOriginals = ctx ? originalTextsOf(ctx.session, true) : undefined;
     // #1125: honor the param description's "Defaults to the current conversation" —
     // the literal "current" (any case) resolves to this session, not the foreign lookup.
     if (!requested || requested === sessionId || requested.toLowerCase() === "current") {

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { defaultConfig, defaultPrompts, validateConfig } from "acp-kernel";
+import { createCore, createInitialState, defaultConfig, defaultPrompts, validateConfig } from "acp-kernel";
 import {
     mergeCompress,
     resolveCompress,
@@ -10,6 +10,7 @@ import {
     resolveCompressPrompts,
 } from "../src/compress-settings.ts";
 import { lookupContextLimit, parseCompressSettings, parseRouteEntry, type ProviderRoutes } from "../src/config.ts";
+import { emergencyNudgeForConfig } from "../src/server/budget.ts";
 import { resolveOutputHeadroomCap } from "../src/util.ts";
 
 test("mergeCompress: model beats provider beats global, per field", () => {
@@ -408,4 +409,28 @@ test("lookupContextLimit: recognizes gemini-4 family models as 1M (1_048_576)", 
     assert.equal(lookupContextLimit("gemini-4-hydrogen-tiered-high"), 1_048_576);
     assert.equal(lookupContextLimit("gemini-4-neon-medium"), 1_048_576);
     assert.equal(lookupContextLimit("google/gemini-4-neon"), 1_048_576);
+});
+
+test("absolute token target gates growth and host nudges without resizing the model", () => {
+    for (const bad of [0, -1, 0.1, "20%", "200000"]) {
+        assert.equal(parseCompressSettings({ targetContextTokens: bad })?.targetContextTokens, undefined);
+    }
+    const settings = mergeCompress(parseCompressSettings({ targetContextTokens: 200000 }));
+    const messages = Array.from({ length: 60 }, (_, i) => ({
+        id: String(i), role: "user" as const, contentType: "text" as const, text: ("message " + i + " ").repeat(700),
+    }));
+    for (const window of [128000, 200000, 258000, 400000, 1000000, 1048576]) {
+        const config = applyCompressSettings(defaultConfig(window), window, settings);
+        assert.equal(config.modelContextLimit, window);
+        assert.deepEqual(validateConfig(config), []);
+        const target = Math.min(200000, Math.ceil(window * config.nudge.emergencyThresholdPct));
+        for (const tokenCount of [101718, target - 1, target]) {
+            const state = createInitialState();
+            state.nudge.lastNudgeShownTokens = 1;
+            const { nudge } = createCore().processTurn({ state, messages, config, tokenCount, tokenCountSource: "usage" });
+            assert.ok(nudge);
+            assert.equal(nudge.shouldInject, tokenCount === target, window + " " + nudge.reason);
+            if (tokenCount < target) assert.equal(emergencyNudgeForConfig(nudge, config), false);
+        }
+    }
 });

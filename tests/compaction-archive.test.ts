@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createCore, createInitialState, defaultConfig, type CoreMessage } from "acp-kernel";
 import type { Session } from "../src/session.ts";
-import { applyCompactionArchive, markCompactionBoundary, preCompactionArchiveOf } from "../src/session.ts";
+import { reapDestroyedSubstrate, applyCompactionArchive, markCompactionBoundary, preCompactionArchiveOf } from "../src/session.ts";
 import { reconcileFoldCoverage } from "../src/fold-reconcile.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
 import { resolveDecompress } from "../src/decompress-shared.ts";
@@ -219,4 +219,24 @@ test("zombie reap (#2695): decompress on a reaped block names the reap reason, n
     assert.match(out, /decompress FAILED: block bReap is an archived block/);
     assert.match(out, /unannounced client history rewrite \(#2695\)/);
     assert.doesNotMatch(out, /not found/);
+});
+
+test("Antigravity checkpoint keeps retired folds searchable and restorable without reactivation", () => {
+    const { session, blockId } = sessionWithActiveBlock();
+    session.meta.protocol = "google";
+    session.metadata.clientHint = "antigravity/cli/1.5.30";
+    session.blockContents.set(blockId, { one: { text: "inner summary", count: 1 }, full: { text: "historicalneedle", count: 7 } });
+    reapDestroyedSubstrate(session, new Set([blockId]), new Set(), noLog);
+    const ctx = archiveCtx(session);
+    const search = (query: string) => executeProxyTool("search_context", { query }, ctx).text;
+    assert.ok(search("compressed early history").includes(blockId));
+    delete preCompactionArchiveOf(session)[blockId].summary; // Pre-upgrade journal.
+    assert.ok(search("historicalneedle").includes(blockId));
+    assert.match(executeProxyTool("acp_status", {}, ctx).text, /whole-block decompress/);
+    assert.match(resolveDecompress({ blockId }, ctx).text, /inner summary/);
+    assert.match(resolveDecompress({ blockId, full: true }, ctx).text, /historicalneedle/);
+    assert.match(resolveDecompress({ blockId, startId: "m00001" }, ctx).text, /FAILED/);
+    assert.equal(session.state.blocks.length, 0);
+    session.blockContents.clear();
+    assert.match(resolveDecompress({ blockId }, ctx).text, /FAILED/);
 });

@@ -461,6 +461,7 @@ export interface TierConfig {
 
 export interface NudgeConfig {
   maxContextLimitPct: number;
+  targetContextTokens?: number;
   minContextLimitPct: number;
   frequency: number;
   iterationThreshold: number;

@@ -23,7 +23,8 @@ import { coveredRefSpan } from "./decompress-shared.js";
 import { describeUncoveredRuns, formatProtectedMass, shortTokenCount, uncoveredAudit } from "./uncovered.js";
 import { withoutTurnSeparators } from "./turn-separator.js";
 import { forkAdoptionSkippedOf } from "./fork-adoption.js";
-import { preCompactionArchiveOf, statusInputBaseline, type Session } from "./session.js";
+import { sharedBlocks } from "./t3-history.js";
+import { checkpointSnapshot, preCompactionArchiveOf, statusInputBaseline, type Session } from "./session.js";
 import { compressBreakerDetail, compressLastFailureCause } from "./stream.js";
 import { describeAdvisory, getAdvisoryState } from "./advisory.js";
 import { getResolverWedgeState } from "./resolver-wedge.js";
@@ -515,10 +516,17 @@ export function handleAcpStatus(args: Record<string, unknown>, ctx: AcpStatusCtx
     if (storageWire.degraded && storageWire.reason) {
         extra.push(`  ⚠ degraded — ${storageWire.reason} (relay this to the user)`);
     }
+    const shared = sharedBlocks(ctx.session);
+    if (shared.length) extra.push("Shared T3 history (read-only, search_context and decompress): " + shared.map(b => b.id).join(", "));
     const archive = preCompactionArchiveOf(ctx.session);
     if (Object.keys(archive).length > 0) {
         extra.push("");
-        extra.push(...formatPreCompactionArchive(archive, args.archiveDetail === true));
+        const available = Object.keys(archive).filter(id => checkpointSnapshot(ctx.session, id));
+        if (available.length) {
+            extra.push(`Before native checkpoint — ${available.length} block(s) available via search_context and whole-block decompress: ${available.slice(0, PRE_COMPACT_ARCHIVE_DETAIL_CAP).join(", ")}${available.length > PRE_COMPACT_ARCHIVE_DETAIL_CAP ? "…" : ""}`);
+        }
+        const unavailable = Object.fromEntries(Object.entries(archive).filter(([id]) => !available.includes(id)));
+        if (Object.keys(unavailable).length) extra.push(...formatPreCompactionArchive(unavailable, args.archiveDetail === true));
     }
     // #1206: conflict evidence (third-party compression plugin detected, or
     // runtime signs another compressor rewrote history) — visible here so the

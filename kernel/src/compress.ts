@@ -30,6 +30,7 @@ import {
   collectFailedCompressCallIds,
   collectLatestProtected,
   collectProtectedToolCallIds,
+  compressibleMessageChars,
   hasUnrecoverableMediaPayload,
   isMessageLatestProtected,
   isMessageProtected,
@@ -580,7 +581,7 @@ export function createCore(ports: Ports = {}): CompressionCore {
         countedRanges++;
         for (const id of resolution.resolved.messageIds) {
           const msg = input.messages.find((m) => m.id === id);
-          totalRangeChars += msg?.text?.length ?? 0;
+          totalRangeChars += msg ? compressibleMessageChars(msg) : 0;
         }
       }
       if (
@@ -2310,11 +2311,13 @@ function decideNudge(input: NudgeInput): NudgeDecision {
   const nudgeGrowthTokens = resolveAdaptiveGrowth(limit, config.nudge);
   const minPressureBenefit = resolveMinPressureBenefit(limit, config.nudge);
 
-  const overLimit = usage >= config.nudge.maxContextLimitPct;
+  const target = config.nudge.targetContextTokens;
+  const overLimit = target === undefined ? usage >= config.nudge.maxContextLimitPct : tokenCount >= target;
   const emergencyOverride = usage >= config.nudge.emergencyThresholdPct;
   // High-pressure band: over maxContextLimitPct (subsumes the emergency
   // threshold). Bypasses growth gate + cadence; gated on effective pending.
   const pressure = overLimit || emergencyOverride;
+  const belowTokenTarget = target !== undefined && !pressure;
   // Phantom-pressure guard: `tokenCount` above can rest on a LOCAL ESTIMATE
   // instead of a billing sample (char-bound fallback — typically while no
   // usage report has landed after an aborted turn, or after a cache-TTL
@@ -2430,7 +2433,7 @@ function decideNudge(input: NudgeInput): NudgeDecision {
   // the model keeps doing small T1 folds, and usage oscillates in the band
   // forever (measured: 21 consecutive ESC injections, zero distills).
   const escalationBandActive =
-    !pressure &&
+    target === undefined && !pressure &&
     config.tiers.enabled &&
     usage >= config.nudge.maxContextLimitPct - 0.05 &&
     usage < config.nudge.maxContextLimitPct;
@@ -2541,7 +2544,7 @@ function decideNudge(input: NudgeInput): NudgeDecision {
           ? `${label} T1: max effective pending ${bestPending}, usage ${Math.round(usage * 100)}%`
           : `${label} T${best} distill: max pending ${bestPending} (T1 effective ${t1Eff}, T2 ${t2Pen}, T3 ${t3Pen}), usage ${Math.round(usage * 100)}%`;
     }
-  } else if (growthReady) {
+  } else if (!belowTokenTarget && growthReady) {
     // #5698 stall escalation: while the T1 channel is proven non-draining,
     // a distill tier whose own mass qualifies may fire ahead of T1 — without
     // the normal `> t1Eff` dominance requirement (the treadmill state has
@@ -2644,6 +2647,8 @@ function decideNudge(input: NudgeInput): NudgeDecision {
   let reason: string;
   if (injectedTier !== null) {
     reason = injectedReason;
+  } else if (belowTokenTarget) {
+    reason = `below token target (${tokenCount}/${target})`;
   } else if (pressure && pressureDeferredNoSample) {
     const label = emergencyOverride ? "EMERGENCY" : "OVER-LIMIT";
     reason = `${label}: usage ${Math.round(usage * 100)}% but the meter reading is estimate-grade (no billing sample landed this cycle, max pending ${maxPending}) — pressure injection held (estimate round ${estimateHoldStreak} of ${maxEstimateHoldRounds}) until a usage-grade reading decides or the estimate-hold backstop elapses; hard-overflow backstop unaffected`;
@@ -2744,6 +2749,7 @@ function decideNudge(input: NudgeInput): NudgeDecision {
       growthFloor,
       hasPendingNudge: hasPendingNudge ? 1 : 0,
       overLimit: overLimit ? 1 : 0,
+      ...(belowTokenTarget ? { belowTokenTarget: 1 } : {}),
       emergencyOverride: emergencyOverride ? 1 : 0,
       pressureDeferredNoSample: pressureDeferredNoSample ? 1 : 0,
       escalationBand: escalationBand ? 1 : 0,

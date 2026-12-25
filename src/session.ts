@@ -1961,7 +1961,19 @@ export function markCompactionBoundary(session: Session): void {
     markDirty(session);
 }
 
-type PreCompactionArchive = Record<string, { at: number; reason: string }>;
+type PreCompactionArchive = Record<string, { at: number; reason: string; summary?: string }>;
+
+function isAntigravitySession(session: Session): boolean {
+    return session.meta.protocol === "google" && String(session.metadata.clientHint).startsWith("antigravity/");
+}
+
+// A native checkpoint replaces the old message IDs. Keep snapshots read-only:
+// reactivating a fold would mask unrelated messages with matching content.
+export function checkpointSnapshot(session: Session, id: string): BlockContent | undefined {
+    if (!isAntigravitySession(session) || !Object.hasOwn(readPreCompactionArchive(session), id)) return;
+    const content = session.blockContents.get(id);
+    return content && content.full.count > 0 && content.full.text ? content : undefined;
+}
 
 function readPreCompactionArchive(session: Session): PreCompactionArchive {
     const raw = session.metadata.preCompactionArchive;
@@ -2104,11 +2116,15 @@ export function reapDestroyedSubstrate(
     const present = new Set(session.state.blocks.map((b) => b.blockId));
     const reaped = [...blockIds].filter((id) => present.has(id));
     if (reaped.length === 0) return [];
+    const summaries = isAntigravitySession(session)
+        ? new Map(session.state.blocks.filter(b => blockIds.has(b.blockId)).map(b => [b.blockId, b.summary]))
+        : undefined;
     session.state.blocks = session.state.blocks.filter((b) => !blockIds.has(b.blockId));
     const archive = readPreCompactionArchive(session);
     const at = Date.now();
     for (const id of reaped) {
         archive[id] = { at, reason: "covered substrate destroyed by unannounced client history rewrite (#2695)" };
+        if (summaries) archive[id].summary = summaries.get(id);
     }
     session.metadata.preCompactionArchive = archive;
     pruneRefsToLiveIds(session, liveRawIds, session.state.messageRefs.byRaw, session.state.messageRefs.byRef);

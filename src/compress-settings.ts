@@ -74,6 +74,7 @@ export function mergeCompress(
         modelContextLimit: pick("modelContextLimit"),
         outputHeadroomMaxPct: pick("outputHeadroomMaxPct"),
         maxContextLimit: pick("maxContextLimit"),
+        targetContextTokens: pick("targetContextTokens"),
         emergencyThresholdPercent: pick("emergencyThresholdPercent"),
         nudgeGrowthTokens: pick("nudgeGrowthTokens"),
         minPressureBenefitTokens: pick("minPressureBenefitTokens"),
@@ -353,6 +354,7 @@ export function resolveAbsorbSettings(s: CompressSettings["absorb"]): AbsorbConf
 export function applyCompressSettings(base: Config, limit: number, s: CompressSettings, recipes: Record<string, NamedProviderRecipe> = {}): ResolvedKernelConfig {
     const nudge = { ...base.nudge };
     const truncate = { ...base.truncate };
+    if (s.targetContextTokens !== undefined) nudge.targetContextTokens = s.targetContextTokens;
     if (s.maxContextLimit !== undefined) {
         nudge.maxContextLimitPct = parsePercent(s.maxContextLimit);
         if (nudge.minContextLimitPct > nudge.maxContextLimitPct) {

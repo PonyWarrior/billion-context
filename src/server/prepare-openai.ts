@@ -1,3 +1,4 @@
+import { pruneHostSnapshots } from "./host-snapshots.js";
 import http from "node:http";
 import type { CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, Prompts } from "acp-kernel";
 import { isRenderedSummaryMessage, renderNudgeText, viableRanges } from "acp-kernel";
@@ -375,6 +376,9 @@ export async function prepareOpenai(
         // OUT of the fold space: system content is host runtime state and
         // must not feed ids/fingerprints. Capture it and re-inject below —
         // otherwise the proxy would forward payloads without any system.
+        if (!wpHit && !envRecordMsgs && (pluginAgentHeader(req.headers) === "opencode" || req.headers["user-agent"]?.startsWith("opencode/"))) {
+            pruneHostSnapshots(parsed, "openai");
+        }
         const converted = wpHit !== undefined ? { msgs: wpHit.view, systemText: wpHit.systemText } : openaiToCore(parsed);
         // The append's record form (ledger structure + tail) overrides the
         // re-canonicalized spliced view when the splice built one (see above) —

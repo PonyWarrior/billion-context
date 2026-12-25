@@ -710,19 +710,29 @@ export function hasUnrecoverableMediaPayload(msg: CoreMessage): boolean {
   }
 
   // Google: inlineData carries bytes (archived); fileData URI refs and
-  // videoMetadata references do not. Unknown part types fold as today —
-  // pinning them would over-block future benign shapes.
+  // standalone videoMetadata references (without inlineData) do not.
+  // Antigravity's read_file for video/mp4 attaches videoMetadata alongside
+  // inlineData on the same part — those bytes are inline and archived.
+  // Unknown part types fold as today — pinning them would over-block future
+  // benign shapes.
   if (Array.isArray(m.rawGoogleParts)) {
     for (const p of m.rawGoogleParts) {
       const part = asObj(p);
       if (!part) continue;
-      if (part.fileData != null || part.videoMetadata != null)
+      if (
+        part.fileData != null ||
+        (part.videoMetadata != null && !hasInlineGoogleData(part))
+      )
         return !hasRefRecoverableMediaPayload(msg);
       const fr = asObj(part.functionResponse);
       if (fr && Array.isArray(fr.parts)) {
         for (const np of fr.parts) {
           const sub = asObj(np);
-          if (sub && (sub.fileData != null || sub.videoMetadata != null))
+          if (
+            sub &&
+            (sub.fileData != null ||
+              (sub.videoMetadata != null && !hasInlineGoogleData(sub)))
+          )
             return !hasRefRecoverableMediaPayload(msg);
         }
       }
@@ -730,6 +740,59 @@ export function hasUnrecoverableMediaPayload(msg: CoreMessage): boolean {
   }
 
   return false;
+}
+
+function hasInlineGoogleData(part: Record<string, unknown>): boolean {
+  const inline = asObj(part.inlineData);
+  return typeof inline?.data === "string" && inline.data.length > 0;
+}
+
+function inlineGoogleDataChars(part: Record<string, unknown>): number {
+  const inline = asObj(part.inlineData);
+  return typeof inline?.data === "string" ? inline.data.length : 0;
+}
+
+/** Effective character weight of a message for the minCompressRange gate.
+ *  Counts msg.text plus a conservative share (base64_len / 16) of inline media
+ *  payloads so short-captioned images/videos aren't hidden below minCompressRange. */
+export function compressibleMessageChars(msg: CoreMessage): number {
+  let chars = (msg.text ?? "").length;
+  const m = msg as CoreMessage & MediaSidecar;
+  let inlineBytes = 0;
+  if (typeof m.imageBase64 === "string") inlineBytes += m.imageBase64.length;
+  if (Array.isArray(m.rawGoogleParts)) {
+    for (const p of m.rawGoogleParts) {
+      const part = asObj(p);
+      if (!part) continue;
+      inlineBytes += inlineGoogleDataChars(part);
+      const fr = asObj(part.functionResponse);
+      if (fr && Array.isArray(fr.parts)) {
+        for (const np of fr.parts) {
+          const sub = asObj(np);
+          if (sub) inlineBytes += inlineGoogleDataChars(sub);
+        }
+      }
+    }
+  }
+  const ab = asObj(m.rawAnthropicBlock);
+  if (ab) {
+    const addAnthropicBlock = (b: Record<string, unknown>) => {
+      const src = asObj(b.source);
+      if (src?.type === "base64" && typeof src.data === "string")
+        inlineBytes += src.data.length;
+      else if (src?.type === "url" && isInlineDataUrl(src.url))
+        inlineBytes += (src.url as string).length;
+    };
+    if (ab.type === "image") addAnthropicBlock(ab);
+    else if (ab.type === "tool_result" && Array.isArray(ab.content)) {
+      for (const p of ab.content) {
+        const sub = asObj(p);
+        if (sub && sub.type === "image") addAnthropicBlock(sub);
+      }
+    }
+  }
+  if (inlineBytes > 0) chars += Math.floor(inlineBytes / 16);
+  return chars;
 }
 
 function anthropicSourceArchivable(

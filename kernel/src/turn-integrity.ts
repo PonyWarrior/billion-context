@@ -308,7 +308,14 @@ export function computeIntegrityWithdrawals(
       if (callId === undefined || handledPairs.has(callId)) continue;
       const resultId = resultIdByCallId.get(callId);
       if (resultId === undefined) continue;
-      if (remaining.has(m.id) === remaining.has(resultId)) continue;
+      const callInFold = remaining.has(m.id);
+      const resultInFold = remaining.has(resultId);
+      if (!callInFold && !resultInFold) continue;
+      // #5531 parity for INV2: an already-covered partner is invisible, not
+      // kept-visible, so folding its remaining sibling leaves both ends hidden.
+      const callHidden = callInFold || (invisibleIds?.has(m.id) ?? false);
+      const resultHidden = resultInFold || (invisibleIds?.has(resultId) ?? false);
+      if (callHidden === resultHidden) continue;
       handledPairs.add(callId);
       remaining.delete(m.id);
       remaining.delete(resultId);

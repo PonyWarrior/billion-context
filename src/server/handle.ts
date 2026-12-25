@@ -1,5 +1,7 @@
+import { pruneHostSnapshots } from "./host-snapshots.js";
 // #1440 P2 cut 3: proxy request pipeline (handle) extracted verbatim from src/server.ts — pure move, zero behavior change.
 
+import { attachThreadHistory } from "../t3-history.js";
 import http from "node:http";
 import { Readable } from "node:stream";
 import fs from "node:fs";
@@ -87,7 +89,7 @@ import { synthesizeTopLevel } from "./fastpath-scan.js";
 import { harvestIdentity } from "../identity-harvest.js";
 import "../identity-sources.js"; // #5825: register every harvested lane (side effect)
 import { prepareOpenai } from "./prepare-openai.js";
-import { prepareGoogle, prepareGoogleCountTokens } from "./prepare-google.js";
+import { prepareGoogle, prepareGoogleCountTokens, projectGoogleCheckpoint } from "./prepare-google.js";
 import { noteSessionLaneSwitch } from "./session-lane.js";
 import { DUMP_PLAINTEXT_BANNER } from "../dump-banner.js";
 import { prepareResponses, prepareResponsesCompact } from "./prepare-responses.js";
@@ -860,7 +862,11 @@ async function handleRequest(
         v1Model = unwrapped.model ?? undefined;
         v1ConvId = extractConversationId(unwrapped.inner) ?? undefined;
         if (isV1BackgroundSideRequest(unwrapped.meta, unwrapped.inner)) {
-            log("info", `v1internal background utility call (requestType=${typeof unwrapped.meta.requestType === "string" ? unwrapped.meta.requestType : "micro"}) — verbatim passthrough, ACP state machine bypassed (#3129)`);
+            const checkpoint = !opts.passthrough && unwrapped.meta.requestType === "checkpoint" && !findRoute(opts.routes, providerDestUrl)?.passthrough
+                ? projectGoogleCheckpoint(unwrapped.inner as GoogleRequestBody, core, config, log, upstreamOrigin, v1ConvId, v1Model)
+                : undefined;
+            if (checkpoint) bodyBuffer = Buffer.from(JSON.stringify({ ...unwrapped.meta, request: checkpoint }));
+            log("info", `v1internal background utility call (requestType=${typeof unwrapped.meta.requestType === "string" ? unwrapped.meta.requestType : "micro"}) — ${checkpoint ? "read-only folded checkpoint" : "verbatim passthrough"}, ACP state machine bypassed (#3129)`);
             await forward(req, res, opts, scrubMsgIdFields(scrubCompatDrop(scrubAnthropicPck(protocol, bodyBuffer, log), compatDropPaths, log), log), null, core, config, log, route, instanceId, undefined, undefined, undefined, v1Model ?? googleModel ?? vertexModel);
             return;
         }
@@ -3503,6 +3509,7 @@ async function handleRequest(
                     } else if (session.incomingImageIndex) {
                         session.incomingImageIndex = undefined;
                     }
+                    if (protocol === "google" && (v1Meta || pluginAgent === "opencode")) pruneHostSnapshots(parsed, "google");
                     const work = parsed;
                     // #3211: pair this request's per-route k̂ calibration policy
                     // (providers[<key>].calibration) onto the session so the NEXT
@@ -3645,6 +3652,7 @@ async function handleRequest(
                 // request (initial AND preflight re-prepares both flow through).
                 const runPrepare = async (): Promise<Prepared> => {
                     const p = await runPrepareInner();
+                    if (clientProvided && !sideRequestLike && !responsesCompact && !countTokens) await attachThreadHistory(p, log);
                     // C5 (PR #7684): a wire-lane change for this session is an
                     // EVENT — one loud line with the explicit cross-wire loss
                     // list (the stored history re-renders on the new lane from

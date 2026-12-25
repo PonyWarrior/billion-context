@@ -144,7 +144,7 @@ type Harness = {
     bodies: string[];
 };
 
-async function withHarness(handler: (raw: string, bodies: string[]) => string, fn: (h: Harness) => Promise<void>): Promise<void> {
+async function withHarness(handler: (raw: string, bodies: string[]) => string, fn: (h: Harness) => Promise<void>, strict = true): Promise<void> {
     const bodies: string[] = [];
     const upstream = http.createServer((req, res) => {
         const chunks: Buffer[] = [];
@@ -154,7 +154,7 @@ async function withHarness(handler: (raw: string, bodies: string[]) => string, f
             bodies.push(raw);
             // Strict-backend emulation: the Qwen3-family chat template rejects a
             // system/developer item past the leading prefix with exactly this 400.
-            const bad = findMidSysDev(raw);
+            const bad = strict ? findMidSysDev(raw) : null;
             if (bad !== null) {
                 res.writeHead(400, { "content-type": "application/json" });
                 res.end(JSON.stringify({ code: "invalid_prompt", message: `artifact:chat_template.jinja: System message must be at the beginning (${bad.role} at input index ${bad.index})` }));
@@ -413,4 +413,39 @@ test("#4166 non-stream JSON loop: client-origin mid system rides verbatim (no re
     } finally {
         globalThis.fetch = previousFetch;
     }
+});
+test("Codex full snapshots supersede stale parts without removing adjacent instructions", async () => {
+    await withHarness(() => completed(100), async (h) => {
+        const catalog = (name: string) => `<skills_instructions>\n## Skills\n### Available skills\n- ${name}\n</skills_instructions>`;
+        const dev = (...parts: string[]) => ({ type: "message", role: "developer", content: parts.map(text => ({ type: "input_text", text })) });
+        const input = [
+            { type: "message", role: "user", content: "start" },
+            dev(catalog("obsolete"), "<command_sessions>running 123</command_sessions>", "keep permissions"),
+            dev("<tools>keep delta</tools>"),
+            dev("<command_sessions>none</command_sessions>"),
+            dev(catalog("current")),
+            { type: "message", role: "user", content: "<command_sessions>running 777</command_sessions>" },
+        ];
+        for (const ua of ["codex_cli_rs/1.0", "other"]) {
+            await turn(h, { "user-agent": ua }, input);
+            const body = h.bodies.at(-1)!;
+            for (const value of ["current", "keep permissions", "keep delta", "running 777", "none</command_sessions>"]) assert.ok(body.includes(value), value);
+            for (const value of ["obsolete", "running 123"]) assert.equal(body.includes(value), ua === "other", value);
+        }
+        const tagged = { ...dev("<command_sessions>running 123</command_sessions>", "keep delta"),
+            internal_chat_message_metadata_passthrough: {
+                content_item_kinds: ["exec.command_sessions", "tools.deferred_namespaces"],
+                content_item_metadata: [{ index: 0 }, { index: 1 }],
+            } };
+        await turn(h, { "user-agent": "T3" }, [input[0]!, tagged, {
+            ...dev("<command_sessions>none</command_sessions>"),
+            internal_chat_message_metadata_passthrough: { content_item_kinds: ["exec.command_sessions"] },
+        }, input[5]!]);
+        const wire = h.bodies.at(-1)!;
+        assert.ok(!wire.includes("running 123") && wire.includes("keep delta"));
+        const mixed = JSON.parse(wire).input.find((item: Item) => JSON.stringify(item).includes("keep delta"));
+        assert.deepEqual(mixed.internal_chat_message_metadata_passthrough, {
+            content_item_kinds: ["tools.deferred_namespaces"], content_item_metadata: [{ index: 1 }],
+        });
+    }, false);
 });

@@ -3,9 +3,11 @@ import assert from "node:assert/strict";
 import { openaiToCore, coreToOpenai } from "../src/wire/openai.js";
 import type { OpenAIRequestBody } from "../src/wire/openai.js";
 import {
+  compressibleMessageChars,
   hasMediaPayload,
   hasUnrecoverableMediaPayload,
 } from "../src/protected.js";
+import { computeIntegrityWithdrawals } from "../src/turn-integrity.js";
 import { assignRefs, BLOCKED_REF } from "../src/refs.js";
 import { MEDIA_REFS_MARKER, collectFoldMediaRefs } from "../src/media-refs.js";
 import { buildCompressibleRanges } from "../src/recommend.js";
@@ -529,7 +531,118 @@ test("hasUnrecoverableMediaPayload pins only control-plane state and refless med
       }),
     ),
     true,
-    "videoMetadata reference pins",
+    "standalone videoMetadata reference without inlineData pins",
+  );
+  assert.equal(
+    hasUnrecoverableMediaPayload(
+      mediaUserMsg("t2", "x", {
+        rawGoogleParts: [
+          {
+            inlineData: { mimeType: "video/mp4", data: "AAAA" },
+            videoMetadata: { endOffset: "15s", fps: 2 },
+          },
+        ],
+      }),
+    ),
+    false,
+    "top-level inlineData with videoMetadata is archived and foldable",
+  );
+  assert.equal(
+    hasUnrecoverableMediaPayload(
+      mediaUserMsg("t3", "x", {
+        rawGoogleParts: [
+          {
+            functionResponse: {
+              name: "read_file",
+              parts: [
+                {
+                  inlineData: { mimeType: "video/mp4", data: "AAAA" },
+                  videoMetadata: { endOffset: "15s", fps: 2, contentLayers: ["FRAMES"] },
+                },
+              ],
+            },
+          },
+        ],
+      }),
+    ),
+    false,
+    "nested functionResponse inlineData with videoMetadata is archived and foldable",
+  );
+  assert.equal(
+    hasUnrecoverableMediaPayload(
+      mediaUserMsg("t4", "x", {
+        rawGoogleParts: [
+          {
+            functionResponse: {
+              name: "read_file",
+              parts: [
+                {
+                  videoMetadata: { endOffset: "15s", fps: 2 },
+                },
+              ],
+            },
+          },
+        ],
+      }),
+    ),
+    true,
+    "nested functionResponse videoMetadata without inlineData still pins",
+  );
+  const videoMsg = mediaUserMsg("t5", "Showing video/mp4", {
+    rawGoogleParts: [
+      {
+        functionResponse: {
+          name: "read_file",
+          parts: [
+            {
+              inlineData: { mimeType: "video/mp4", data: "A".repeat(160_000) },
+              videoMetadata: { endOffset: "15s", fps: 2 },
+            },
+          ],
+        },
+      },
+    ],
+  });
+  assert.ok(
+    compressibleMessageChars(videoMsg) >= 10_000,
+    "inline video payload contributes to compressibleMessageChars for minCompressRange",
+  );
+  const callMsg: CoreMessage = {
+    id: "c1",
+    role: "assistant",
+    contentType: "tool-call",
+    toolName: "read_file",
+    toolCallId: "tc1",
+    text: "call",
+  };
+  const resultMsg: CoreMessage = {
+    ...videoMsg,
+    id: "r1",
+    role: "tool",
+    contentType: "tool-result",
+    toolName: "read_file",
+    toolCallId: "tc1",
+  };
+  const wCovered = computeIntegrityWithdrawals(
+    [callMsg, resultMsg],
+    new Set(["r1"]),
+    undefined,
+    new Set(["c1"]),
+  );
+  assert.equal(
+    wCovered.withdrawn.size,
+    0,
+    "tool-result whose tool-call is already covered (invisible) can fold without INV2 withdrawal",
+  );
+  const wVisible = computeIntegrityWithdrawals(
+    [callMsg, resultMsg],
+    new Set(["r1"]),
+    undefined,
+    new Set(),
+  );
+  assert.ok(
+    wVisible.withdrawn.has("r1"),
+    "tool-result whose tool-call is still visible is still withdrawn by INV2",
   );
   assert.equal(
     hasUnrecoverableMediaPayload(

@@ -242,6 +242,9 @@ export type CompressSettings = {
      *  (bypasses growth-gate + cadence). Accepts a ratio (0.75) or percent
      *  string ("75%"). Maps to kernel `nudge.maxContextLimitPct`. */
     maxContextLimit?: number | string;
+    /** Absolute trigger for automatic nudges, overriding normal cadence and
+     *  percentage pressure. Emergency protection still applies. */
+    targetContextTokens?: number;
     /** Context usage percentage that triggers emergency truncation of large
      *  tool outputs. Accepts a ratio (0.95) or percent string ("95%"). Must
      *  be >= maxContextLimit. Maps to kernel `nudge.emergencyThresholdPct` +
@@ -2693,7 +2696,7 @@ const KNOWN_TOP_LEVEL_KEYS = new Set([
 // an unknown top-level key that appears here almost certainly belongs one
 // level down under "compress". Keep in sync with parseCompressSettings.
 const COMPRESS_SETTING_FIELDS = new Set([
-    "modelContextLimit", "maxContextLimit", "emergencyThresholdPercent",
+    "modelContextLimit", "maxContextLimit", "targetContextTokens", "emergencyThresholdPercent",
     "nudgeGrowthTokens", "minPressureBenefitTokens", "requireUsageSampleForPressure", "maxEstimateHoldRounds", "tierNudgeTokens", "nudgeModelDecided", "nudgeDecisionMaxTokens",
     "requireNudge", "requireRecommendation", "postComPressTail",
     "preserveRecentMessages", "preserveRecentTokens",
@@ -3555,6 +3558,11 @@ export function parseCompressSettings(v: unknown): (CompressSettings & { injectT
     }
     // #3211: an explicit 0 is meaningful (legacy any-pending), so validate
     // >= 0 instead of takeNumber's plain finite check.
+    if ("targetContextTokens" in obj) {
+        const v = obj.targetContextTokens;
+        if (typeof v !== "number" || !Number.isSafeInteger(v) || v <= 0) ok = false;
+        else out.targetContextTokens = v;
+    }
     if ("minPressureBenefitTokens" in obj) {
         const v = obj.minPressureBenefitTokens;
         if (typeof v !== "number" || !Number.isFinite(v) || v < 0) ok = false;

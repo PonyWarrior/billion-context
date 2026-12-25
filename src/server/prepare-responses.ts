@@ -2,6 +2,7 @@ import http from "node:http";
 import type { AbsorbConfig, CompressionCore, Config, CoreMessage, NudgeDecision, PackSurface, Prompts } from "acp-kernel";
 import { defaultCountTokens, buildBlockOpsSystemPrompt, renderNudgeText, viableRanges } from "acp-kernel";
 import { recordNudgeInject } from "../cache-ledger.js";
+import { pruneCodexSnapshots } from "./codex-snapshots.js";
 import { coreToResponses, injectResponsesDeveloperMessage, type BiliMessage, type ResponseInputItem, type ResponsesProjection, type ResponsesRequestBody } from "acp-kernel/wire";
 import type { CompressReasoningConfig } from "../reasoning-drop.js";
 import { resolveAbsorbSettings } from "../compress-settings.js";
@@ -285,6 +286,11 @@ export async function prepareResponses(
                 parsed.input = [...coreToResponses(prefix), ...entries];
             }
             log("info", `[${sessionId}] envelope: minimal body spliced (${env.cmd}, ${(parsed.input as unknown[]).length} wire element(s) from ${env.cmd === "create" ? "entries" : "ledger+tail"})`);
+        }
+        if (Array.isArray(parsed.input)) {
+            const before = parsed.input.length;
+            parsed.input = pruneCodexSnapshots(parsed.input, isCodexHost(req.headers) || pluginAgentHeader(req.headers) === "opencode");
+            if (before !== parsed.input.length) log("info", `[${sessionId}] skipped ${before - parsed.input.length} superseded Codex snapshot messages`);
         }
         const projection = responsesToCore(parsed);
         if (checkpoint && checkpoint !== session.metadata.codexNativeCompactionKey) {

@@ -21,6 +21,7 @@ import { nudgeSuppressed } from "../session-self-heal.js";
 import { breakerRescueGrant, compressBreakerArmed, withBreakerRescueSuffix } from "../stream.js";
 import { absorbAbortedTurnGrowth, nudgeStampsOf, restoreNudgeStamps, applyCompactionArchive, coveredRealHistoryIds, detectUnannouncedHistoryRewrite, foldCoverage, markCompactionBoundary, markDirty, markNativeCompactionBoundary, reconcileNativeCompactionBoundary, REWRITE_MIN_INCOMING_TOTAL, snapshotMessages, type Session } from "../session.js";
 import { getStore } from "../persist.js";
+import { listSessions, peekSession } from "../session.js";
 import { buildAck, checkAppendAnchor, checkAppendReplay, envelopePinHandoff, EnvelopeRejectError, ENV_ACK_HEADER, parseEnvelopeForLane, rebuildAppendPrefix, restampTailCores, stripEnvelopeField } from "./envelope.js";
 import { tryIncrementalPin } from "../snapshot/stage0.js";
 import { recordConflict } from "../conflict-watch.js";
@@ -638,6 +639,56 @@ export async function prepareGoogle(
     return { body: JSON.stringify(rebuilt), parsedBody: rebuilt, session, processedMessages, originalMessages, judgeBaseline, protocol: "google", responseExtraHeaders: googleResponseHeaders, envDebug, stream, compressInjected: injectTools, pluginMode, mcpDialectNote: laneDecisions.mcpDialect, nudge, nudgeOutcome, nudgeStampsBefore: nudgeOutcome === "injected" ? nudgeStampsBefore : undefined, prompts, surface, google: { system: googleClientSystem, model }, systemNotes: sysNotes, renderTags: renderStrategy } as Prepared;
 }
 
+function previewGoogleContents(
+    msgs: BiliMessage[], core: CompressionCore, config: Config, session: Session,
+    model: string | undefined, renderTags: "none" | "text-only",
+): GoogleContent[] {
+    const turn = core.processTurn({ messages: msgs, state: session.state, config: ccrLoopConfig(session, config), tokenCount: usageGradeInputBaseline(session), renderTags, contentStore: contentStoreOf(session) });
+    const stripped = stripKernelSummaries(turn.messages, turn.state);
+    return coreToGoogle(stripped as BiliMessage[], { model });
+}
+
+// Antigravity can replay the entire transcript to summarize a model switch.
+// Only reuse summaries whose source messages are actually in this request.
+export function projectGoogleCheckpoint(
+    parsed: GoogleRequestBody, core: CompressionCore, config: Config,
+    log: (level: string, msg: string) => void, origin: string, id?: string, model?: string,
+): GoogleRequestBody | undefined {
+    try {
+        // Match normal-turn IDs even when Antigravity replays Bili receipts.
+        // Keep the original request intact for unmatched checkpoints.
+        const clean = structuredClone(parsed);
+        stripRawStage(clean, "google");
+        const { msgs } = googleToCore(clean);
+        const ids = new Set(msgs.map(m => m.id));
+        const load = (key: string) => peekSession(key) ?? getStore().loadSync(key, { protocol: "google", upstreamOrigin: origin });
+        const matchesHistory = (s: Session | null | undefined): s is Session => {
+            if (!s || s.meta.protocol !== "google" || s.meta.upstreamOrigin !== origin) return false;
+            const covered = coveredRealHistoryIds(s.state.blocks);
+            return covered.size >= (id ? 1 : 16) && [...covered].every(key => ids.has(key));
+        };
+        const matches = (id ? [load(id)] : listSessions()).filter(matchesHistory);
+        // After a restart a checkpoint may arrive before the first normal turn.
+        // Bound cold reads and require the same content proof as for live sessions.
+        if (!id && ids.size >= 16 && !matches.length) {
+            const recent = (getStore().unifiedSessionSummaries() ?? [])
+                .filter(row => row.protocol === "google" && row.origin === origin && row.status === "active" && row.blocks > 0)
+                .sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 3);
+            for (const row of recent) {
+                const candidate = load(row.sessionId);
+                if (matchesHistory(candidate)) matches.push(candidate);
+            }
+        }
+        if (matches.length !== 1) return;
+        const contents = previewGoogleContents(msgs, core, config, matches[0], model, "none");
+        const body = { ...parsed, contents };
+        if (body.contents.length && JSON.stringify(body.contents).length < JSON.stringify(parsed.contents).length) return body;
+    } catch (err) {
+        log("warn", `Checkpoint preview unavailable: ${String(err)}`);
+    }
+    return undefined;
+}
+
 /** `POST /v1beta/models/<model>:countTokens` — the fold-prune twin of
  *  prepareCountTokens: the client measures the payload the proxy would
  *  actually forward. Gemini's endpoint reads `contents`/`systemInstruction`
@@ -655,10 +706,9 @@ export function prepareGoogleCountTokens(
         const { msgs } = googleToCore(parsed);
         // Read-only preview: the store rides in so placeholder substitution is
         // counted, but nothing is adopted (state is discarded here too).
-        const turn = core.processTurn({ messages: msgs, state: session.state, config: ccrLoopConfig(session, config), tokenCount: usageGradeInputBaseline(session), renderTags: knobRenderNone() ? "none" : "text-only", contentStore: contentStoreOf(session) });
-        const stripped = stripKernelSummaries(turn.messages, turn.state);
-        const rebuilt: GoogleRequestBody = { ...parsed, contents: coreToGoogle(stripped as BiliMessage[], { model }) };
-        log("info", `[${sessionId}] countTokens pruned: ${msgs.length} → ${stripped.length} msgs`);
+        const contents = previewGoogleContents(msgs, core, config, session, model, knobRenderNone() ? "none" : "text-only");
+        const rebuilt: GoogleRequestBody = { ...parsed, contents };
+        log("info", `[${sessionId}] countTokens pruned: ${msgs.length} ? ${contents.length} contents`);
         return {
             body: JSON.stringify(rebuilt),
             session,

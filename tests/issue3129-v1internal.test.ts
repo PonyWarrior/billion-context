@@ -5,6 +5,8 @@ import test from "node:test";
 
 process.env.NODE_ENV = "test";
 
+import { googleToCore } from "acp-kernel/wire";
+import { getSession } from "../src/session.ts";
 import { defaultConfig } from "acp-kernel";
 import { startServer } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
@@ -529,6 +531,61 @@ test("v1internal preflight summarization wraps the summary request in the v1inte
         const stdSumParsed = JSON.parse(stdSummaryCalls[0].raw) as Record<string, unknown>;
         assert.equal(stdSumParsed.request, undefined, "standard Google summary call must not carry v1internal .request wrapper");
         assert.ok(Array.isArray(stdSumParsed.contents), "standard Google summary call must keep top-level contents");
+    } finally {
+        proxy.close();
+        upstream.close();
+    }
+});
+
+
+test("checkpoint projection folds only matched history without advancing the conversation", async () => {
+    const calls: Call[] = [];
+    const upstream = makeUpstream(calls);
+    upstream.listen(0, "127.0.0.1");
+    await once(upstream, "listening");
+    const port = (upstream.address() as { port: number }).port;
+    const proxy = await startProxy(port);
+    await once(proxy, "listening");
+    const proxyPort = (proxy.address() as { port: number }).port;
+    const id = "839adf35-5b57-4483-80e9-b716f562d776";
+    try {
+        const session = getSession(id, { protocol: "google", upstreamOrigin: "http://127.0.0.1:" + port });
+        const req = v1Request({ convId: id, requestType: "checkpoint", model: "claude-opus-5-5" });
+        const inner = req.request as { contents: ReturnType<typeof longContents> };
+        inner.contents.unshift(...Array.from({ length: 16 }, (_, i) => ({
+            role: i % 2 ? "model" : "user", parts: [{ text: "checkpoint test " + i + "x".repeat(i === 0 ? 50 : 330_000) }],
+        })));
+        inner.contents[1].parts[0].text += "\n";
+        const ids = googleToCore(inner as import("acp-kernel/wire").GoogleRequestBody).msgs.slice(0, 20).map(m => m.id);
+        session.state.blocks.push({
+            blockId: "b1", runId: "r1", tier: 1, active: true, summary: "saved decisions",
+            directMessageIds: ids, effectiveMessageIds: ids, directBlockIds: [],
+            compressedTokens: 200, createdAt: Date.now(), survivedCount: 0, generation: "young",
+        });
+        const before = JSON.stringify(session.state);
+        // The client replays proxy receipts that normal turns remove before hashing.
+        inner.contents[1].parts[0].text += "\u{1F4E6} [ACP] Compressed m00010\u2013m00040 \u2192 1 block(s).";
+        const send = async () => {
+            const result = await drive(proxyPort, port, "/v1internal:streamGenerateContent", req);
+            assert.equal(result.status, 200);
+            return JSON.parse(calls.at(-1)!.raw);
+        };
+        const seen = await send();
+        assert.equal(seen.requestType, "checkpoint");
+        assert.equal(seen.model, req.model);
+        assert.ok(JSON.stringify(seen.request).length < 10_000);
+        assert.match(JSON.stringify(seen.request.contents), /saved decisions/);
+        assert.doesNotMatch(JSON.stringify(seen.request.contents), /Turn 1:/);
+        assert.match(JSON.stringify(seen.request.contents), /Turn 5:/);
+        assert.equal(JSON.stringify(session.state), before);
+        Object.assign(inner, { systemInstruction: systemInstruction() });
+        assert.match(JSON.stringify((await send()).request.contents), /saved decisions/);
+        const other = getSession("839adf35-5b57-4483-80e9-b716f562d777", { protocol: "google", upstreamOrigin: "http://127.0.0.1:" + port });
+        other.state.blocks.push(...session.state.blocks);
+        assert.deepEqual((await send()).request, inner);
+        Object.assign(inner, { systemInstruction: systemInstruction(id) });
+        inner.contents[0].parts[0].text = "another conversation";
+        assert.deepEqual((await send()).request, inner);
     } finally {
         proxy.close();
         upstream.close();

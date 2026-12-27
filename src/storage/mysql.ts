@@ -1786,6 +1786,19 @@ export class MysqlBackend implements StorageBackend {
                 });
             }
         }
+        if (out.includes('"data":"{$media:')) {
+            const dataRe = /"data":"\{\$media:([0-9a-f]{64})\}"/g;
+            const hashes = new Set<string>();
+            for (const m of out.matchAll(dataRe)) hashes.add(m[1]);
+            if (hashes.size > 0) {
+                const cache = new Map<string, string | null>();
+                for (const h of hashes) cache.set(h, await this.getContent(conn, h));
+                out = out.replace(dataRe, (all: string, hash: string) => {
+                    const bytes = cache.get(hash);
+                    return typeof bytes === "string" && bytes.length > 0 ? `"data":"${bytes}"` : all;
+                });
+            }
+        }
         return out;
     }
 

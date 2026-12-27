@@ -1335,9 +1335,23 @@ export class UnifiedShadow {
         return this.sync.backupInto(dstPath);
     }
 
-    gc(opts: { archiveAfterDays: number; archiveDir: string; vacuum?: "full" | "incremental" }): { archived: number; contentRowsDeleted: number } {
+    gc(opts: {
+        archiveAfterDays: number;
+        archiveDir: string;
+        vacuum?: "full" | "incremental";
+        mediaCull?: { enabled?: boolean; cullFolded?: boolean; maxAgeDays?: number; minBytes?: number };
+    }): { archived: number; contentRowsDeleted: number } {
         if (this.sync === null) return { archived: 0, contentRowsDeleted: 0 };
         return this.sync.gc(opts);
+    }
+
+    cullMedia(opts?: { cullFolded?: boolean; maxAgeDays?: number; minBytes?: number; now?: number }): {
+        culledLinks: number;
+        contentRowsDeleted: number;
+        bytesFreed: number;
+    } {
+        if (this.sync === null) return { culledLinks: 0, contentRowsDeleted: 0, bytesFreed: 0 };
+        return this.sync.cullMedia(opts);
     }
 
     restoreArchived(sessionId: string, opts: { archiveDir: string }): { ok: boolean; reason?: string } {

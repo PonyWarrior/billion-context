@@ -1033,6 +1033,18 @@ export function fileStorageArchiveAfterDays(): number | undefined {
     return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined;
 }
 
+export interface MediaCullConfig {
+    enabled: boolean;
+    cullFolded: boolean;
+    maxAgeDays: number;
+    minBytes: number;
+}
+
+export function fileStorageMediaCull(): { enabled?: boolean; cullFolded?: boolean; maxAgeDays?: number; minBytes?: number } | undefined {
+    const v = loadConfigFile().storage?.mediaCull;
+    return v && typeof v === "object" ? v : undefined;
+}
+
 export function fileStorageBackend(): string | undefined {
     const v = loadConfigFile().storage?.backend;
     return typeof v === "string" ? v : undefined;
@@ -1101,6 +1113,27 @@ export function resolveArchiveAfterDays(env: NodeJS.ProcessEnv = process.env, fi
     }
     if (typeof fileDays === "number" && Number.isFinite(fileDays) && fileDays >= 0) return fileDays;
     return 365;
+}
+
+export function resolveMediaCullConfig(
+    env: NodeJS.ProcessEnv = process.env,
+    fileCfg?: { enabled?: boolean; cullFolded?: boolean; maxAgeDays?: number; minBytes?: number },
+): MediaCullConfig {
+    const rawEnabled = env.BILI_STORAGE_MEDIA_CULL?.trim().toLowerCase();
+    const enabled =
+        rawEnabled === "1" || rawEnabled === "true" || rawEnabled === "on"
+            ? true
+            : rawEnabled === "0" || rawEnabled === "false" || rawEnabled === "off"
+                ? false
+                : fileCfg?.enabled === true;
+    const cullFolded = fileCfg?.cullFolded !== false;
+    const maxAgeDays = typeof fileCfg?.maxAgeDays === "number" && Number.isFinite(fileCfg.maxAgeDays) && fileCfg.maxAgeDays >= 0
+        ? fileCfg.maxAgeDays
+        : 7;
+    const minBytes = typeof fileCfg?.minBytes === "number" && Number.isFinite(fileCfg.minBytes) && fileCfg.minBytes >= 0
+        ? Math.floor(fileCfg.minBytes)
+        : 65536;
+    return { enabled, cullFolded, maxAgeDays, minBytes };
 }
 
 export function resolveStorageMode(env: NodeJS.ProcessEnv = process.env, fileUnified?: string): StorageMode {

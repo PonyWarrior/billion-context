@@ -2367,6 +2367,18 @@ type FileConfig = {
          *  sweep (archive + tombstone + CAS release). 0 disables; env
          *  BILI_STORAGE_ARCHIVE_AFTER_DAYS wins. Default 365. */
         archiveAfterDays?: number;
+        /** Opt-in media blob culling from SQLite CAS (`message_media` + zero-ref
+         *  `content` rows) while leaving `{$media:<hash>}` placeholders intact so
+         *  message identity, fold coverage, and prompt cache stay unaffected. */
+        mediaCull?: {
+            enabled?: boolean;
+            /** Cull media referenced only by folded messages (covered by an active block). Default true. */
+            cullFolded?: boolean;
+            /** Cull media on messages/sessions older than N days (0 disables age culling). Default 7. */
+            maxAgeDays?: number;
+            /** Minimum CAS blob byte_len eligible for culling. Default 65536 (64 KiB). */
+            minBytes?: number;
+        };
     };
     /** Network & timing knobs (#2030) — every field was an env-only variable
      *  before (BILI_*_MS / BILI_REPLAY_* family); env still wins when set.

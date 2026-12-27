@@ -4521,7 +4521,81 @@ export class UnifiedStore {
      *  on an unconverted legacy (auto_vacuum=INCREMENTAL) file; on the #8215
      *  default 0-layout it is a no-op — reclamation there is the offline
      *  full rewrite only. */
-    gc(opts: { archiveAfterDays: number; archiveDir: string; now?: number; vacuum?: "full" | "incremental" }): { archived: number; contentRowsDeleted: number } {
+    /** Opt-in media blob culling: detaches `message_media` rows for folded
+     *  and/or aged messages whose CAS blob is >= minBytes, decrements
+     *  `content.refcount`, and sweeps newly zero-ref CAS rows. Leaves
+     *  `messages.content_hash` and `messages.identity` untouched (they hash
+     *  the `{$media:<hash>}` placeholder), so fold coverage and cache stability
+     *  are preserved. Shared blobs still referenced by any live/unfolded
+     *  message keep refcount > 0 and stay intact. */
+    cullMedia(opts: { cullFolded?: boolean; maxAgeDays?: number; minBytes?: number; now?: number } = {}): {
+        culledLinks: number;
+        contentRowsDeleted: number;
+        bytesFreed: number;
+    } {
+        if (!this.legacyTablesPresent) return { culledLinks: 0, contentRowsDeleted: 0, bytesFreed: 0 };
+        const cullFolded = opts.cullFolded !== false;
+        const maxAgeDays = opts.maxAgeDays ?? 7;
+        const minBytes = opts.minBytes ?? 65536;
+        const now = opts.now ?? Date.now();
+        if (!cullFolded && maxAgeDays <= 0) return { culledLinks: 0, contentRowsDeleted: 0, bytesFreed: 0 };
+
+        const cutoff = maxAgeDays > 0 ? now - maxAgeDays * 86_400_000 : -1;
+        const clauses: string[] = [];
+        const params: (string | number)[] = [minBytes];
+        if (cullFolded) {
+            clauses.push(
+                "EXISTS (SELECT 1 FROM blocks b WHERE b.session_id = mm.session_id AND b.active = 1 AND mm.seq BETWEEN b.start_seq AND b.end_seq)",
+            );
+        }
+        if (maxAgeDays > 0) {
+            clauses.push("COALESCE(m.ts, s.updated_at, 0) < ?");
+            params.push(cutoff);
+        }
+        const candidates = this.db
+            .prepare(
+                `SELECT mm.session_id, mm.seq, mm.media_hash, c.byte_len
+                 FROM message_media mm
+                 JOIN content c ON c.hash = mm.media_hash
+                 LEFT JOIN messages m ON m.session_id = mm.session_id AND m.seq = mm.seq
+                 LEFT JOIN sessions s ON s.session_id = mm.session_id
+                 WHERE c.byte_len >= ? AND (${clauses.join(" OR ")})`,
+            )
+            .all(...params) as { session_id: string; seq: number; media_hash: string; byte_len: number }[];
+        if (candidates.length === 0) return { culledLinks: 0, contentRowsDeleted: 0, bytesFreed: 0 };
+
+        const delLink = this.db.prepare("DELETE FROM message_media WHERE session_id = ? AND seq = ? AND media_hash = ?");
+        const decRef = this.db.prepare("UPDATE content SET refcount = refcount - 1 WHERE hash = ?");
+        const touched = new Map<string, number>();
+        this.db.transaction(() => {
+            for (const row of candidates) {
+                const res = delLink.run(row.session_id, row.seq, row.media_hash) as { changes?: number };
+                if ((res.changes ?? 0) > 0) {
+                    decRef.run(row.media_hash);
+                    touched.set(row.media_hash, row.byte_len);
+                }
+            }
+        });
+        let bytesFreed = 0;
+        const checkZero = this.db.prepare("SELECT refcount FROM content WHERE hash = ?");
+        for (const [h, len] of touched) {
+            const r = checkZero.get(h) as { refcount: number } | undefined;
+            if (r && r.refcount <= 0) bytesFreed += len;
+        }
+        const contentRowsDeleted = this.collectZeroRefContent(GC_ZERO_REF_BATCH_SIZE);
+        if (candidates.length > 0) {
+            loggerLog("info", `[storage] mediaCull: detached ${candidates.length} link(s), deleted ${contentRowsDeleted} CAS blob(s), freed ${formatDbSize(bytesFreed)}`);
+        }
+        return { culledLinks: candidates.length, contentRowsDeleted, bytesFreed };
+    }
+
+    gc(opts: {
+        archiveAfterDays: number;
+        archiveDir: string;
+        now?: number;
+        vacuum?: "full" | "incremental";
+        mediaCull?: { enabled?: boolean; cullFolded?: boolean; maxAgeDays?: number; minBytes?: number };
+    }): { archived: number; contentRowsDeleted: number } {
         // #4612: full VACUUM is an O(db-size) atomic rewrite under the exclusive
         // write lock with no intermediate progress. Running it against a db that
         // another live process is writing starves that process until its storage
@@ -4553,6 +4627,17 @@ export class UnifiedStore {
                 if (r.ok) archived++;
                 if (r.contentRowsDeleted) contentRowsDeleted += r.contentRowsDeleted;
             }
+        }
+        // Optional media blob culling (folded/aged media >= minBytes) runs before
+        // zero-ref collection and optional VACUUM.
+        if (this.legacyTablesPresent && opts.mediaCull?.enabled) {
+            const culled = this.cullMedia({
+                cullFolded: opts.mediaCull.cullFolded,
+                maxAgeDays: opts.mediaCull.maxAgeDays,
+                minBytes: opts.mediaCull.minBytes,
+                now,
+            });
+            contentRowsDeleted += culled.contentRowsDeleted;
         }
         // KDD #25: the CAS lives in the legacy group — a 7-table instance
         // has no content table, so the sweep (the report below it) is
@@ -5670,6 +5755,16 @@ export class UnifiedStore {
                 (all: string, mime: string, hash: string) => {
                     const bytes = this.getContent(hash);
                     return typeof bytes === "string" && bytes.length > 0 ? `data:${mime};base64,${bytes}` : all;
+                },
+            );
+        }
+        // Restore Google inlineData.data and Anthropic source.data blobs split into CAS.
+        if (out.includes('"data":"{$media:')) {
+            out = out.replace(
+                /"data":"\{\$media:([0-9a-f]{64})\}"/g,
+                (all: string, hash: string) => {
+                    const bytes = this.getContent(hash);
+                    return typeof bytes === "string" && bytes.length > 0 ? `"data":"${bytes}"` : all;
                 },
             );
         }

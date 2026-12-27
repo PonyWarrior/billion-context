@@ -36,25 +36,87 @@ const MEDIA_URL_MARKER_RE = new RegExp(
     `data:([a-zA-Z0-9.+\\/-]+);base64,([A-Za-z0-9+/=]{${MIN_MEDIA_URL_SPLIT_BYTES},})`,
     "g",
 );
+const MEDIA_PLACEHOLDER_RE = /^\{\$media:[0-9a-f]{64}\}$/;
+
+/** True when `v` is a split/culled `{$media:<sha256>}` placeholder string. */
+export function isMediaPlaceholder(v: unknown): v is string {
+    return typeof v === "string" && MEDIA_PLACEHOLDER_RE.test(v);
+}
+
+/** Recursively extract Google `inlineData.data` / `inline_data.data` and
+ *  Anthropic `source.data` (`type: "base64"`) blobs >= MIN_MEDIA_URL_SPLIT_BYTES
+ *  into the shared CAS map, replacing each string with `{$media:<sha256>}`.
+ *  Preserves JSON key order so hydrate(split(x)) === x byte-for-byte. */
+function splitNestedWireMedia(
+    node: unknown,
+    byHash: Map<string, string>,
+    media: { hash: string; bytes: string }[],
+    parentKey?: string,
+): boolean {
+    if (node === null || typeof node !== "object") return false;
+    let changed = false;
+    if (Array.isArray(node)) {
+        for (let i = 0; i < node.length; i++) {
+            if (splitNestedWireMedia(node[i], byHash, media)) changed = true;
+        }
+        return changed;
+    }
+    const obj = node as Record<string, unknown>;
+    const isGoogleInline = parentKey === "inlineData" || parentKey === "inline_data";
+    const isAnthropicBase64 = parentKey === "source" && obj.type === "base64";
+    if ((isGoogleInline || isAnthropicBase64) && typeof obj.data === "string" && obj.data.length >= MIN_MEDIA_URL_SPLIT_BYTES && !MEDIA_PLACEHOLDER_RE.test(obj.data)) {
+        const bytes = obj.data;
+        const mediaHash = sha256Hex(bytes);
+        if (!byHash.has(mediaHash)) {
+            byHash.set(mediaHash, bytes);
+            media.push({ hash: mediaHash, bytes });
+        }
+        obj.data = `{$media:${mediaHash}}`;
+        changed = true;
+    }
+    for (const k of Object.keys(obj)) {
+        const v = obj[k];
+        if (v !== null && typeof v === "object") {
+            if (splitNestedWireMedia(v, byHash, media, k)) changed = true;
+        }
+    }
+    return changed;
+}
 
 export function splitMediaContent(content: string): { content: string; hash: string; media: { hash: string; bytes: string }[] } {
     const media: { hash: string; bytes: string }[] = [];
+    const byHash = new Map<string, string>();
     let split = content;
-    if (content.includes("\"imageBase64\"")) {
-        let parsed: { imageBase64?: unknown };
+    const hasTopImage = content.includes("\"imageBase64\"");
+    const hasNestedMedia =
+        content.includes("\"inlineData\"") ||
+        content.includes("\"inline_data\"") ||
+        content.includes("\"type\":\"base64\"");
+    if (hasTopImage || hasNestedMedia) {
+        let parsed: ({ imageBase64?: unknown } & Record<string, unknown>) | undefined;
         try {
-            parsed = JSON.parse(content) as { imageBase64?: unknown };
+            parsed = JSON.parse(content) as { imageBase64?: unknown } & Record<string, unknown>;
         } catch {
-            parsed = undefined as unknown as { imageBase64?: unknown };
+            parsed = undefined;
         }
-        if (parsed) {
-            const bytes = parsed.imageBase64;
-            if (typeof bytes === "string" && bytes.length > 0) {
-                const mediaHash = sha256Hex(bytes);
-                parsed.imageBase64 = { $media: mediaHash };
-                split = JSON.stringify(parsed);
-                media.push({ hash: mediaHash, bytes });
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            let mutated = false;
+            if (hasTopImage) {
+                const bytes = parsed.imageBase64;
+                if (typeof bytes === "string" && bytes.length > 0 && !MEDIA_PLACEHOLDER_RE.test(bytes)) {
+                    const mediaHash = sha256Hex(bytes);
+                    parsed.imageBase64 = { $media: mediaHash };
+                    if (!byHash.has(mediaHash)) {
+                        byHash.set(mediaHash, bytes);
+                        media.push({ hash: mediaHash, bytes });
+                    }
+                    mutated = true;
+                }
             }
+            if (hasNestedMedia && splitNestedWireMedia(parsed, byHash, media)) {
+                mutated = true;
+            }
+            if (mutated) split = JSON.stringify(parsed);
         }
     }
     // #4069: raw wire sidecars (rawOpenaiContent / rawOpenaiContentParts /
@@ -63,7 +125,6 @@ export function splitMediaContent(content: string): { content: string; hash: str
     // data URL. Swap every sufficiently large payload for its CAS hash, mime
     // prefix and JSON structure untouched, so hydration is byte-identical.
     if (split.includes(";base64,")) {
-        const byHash = new Map(media.map((m) => [m.hash, m.bytes]));
         split = split.replace(MEDIA_URL_MARKER_RE, (_all: string, mime: string, payload: string) => {
             const mediaHash = sha256Hex(payload);
             if (!byHash.has(mediaHash)) {

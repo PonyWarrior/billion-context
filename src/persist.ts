@@ -19,9 +19,11 @@ import {
     resolveJsonWriterChoice,
     sessionResidentHardMaxBytes,
     resolveArchiveAfterDays,
+    resolveMediaCullConfig,
     fileStorageUnified,
     fileStorageJsonWriter,
     fileStorageArchiveAfterDays,
+    fileStorageMediaCull,
     fileStorageWalJournalSizeLimit,
     fileStorageBackend,
     fileStorageMysqlDsn,
@@ -2212,13 +2214,24 @@ export class SessionStore {
      *  collection + optional vacuum) through the live sidecar. Returns null
      *  when the unified store is unavailable (no unified index). The
      *  archive dir defaults to <sessions>/archive next to the envelopes. */
-    unifiedGc(opts: { archiveAfterDays?: number; vacuum?: "full" | "incremental"; archiveDir?: string } = {}): { archived: number; contentRowsDeleted: number } | null {
+    unifiedGc(opts: { archiveAfterDays?: number; vacuum?: "full" | "incremental"; archiveDir?: string; mediaCull?: { enabled?: boolean; cullFolded?: boolean; maxAgeDays?: number; minBytes?: number } } = {}): { archived: number; contentRowsDeleted: number } | null {
         if (!this.shadow || this.shadow.stats.disabled) return null;
         try {
             const days = opts.archiveAfterDays ?? resolveArchiveAfterDays(undefined, fileStorageArchiveAfterDays());
-            return this.shadow.gc({ archiveAfterDays: days, archiveDir: opts.archiveDir ?? join(this.sessionsDir, "archive"), vacuum: opts.vacuum });
+            const mediaCull = opts.mediaCull ?? resolveMediaCullConfig(undefined, fileStorageMediaCull());
+            return this.shadow.gc({ archiveAfterDays: days, archiveDir: opts.archiveDir ?? join(this.sessionsDir, "archive"), vacuum: opts.vacuum, mediaCull });
         } catch (err) {
             this.log("warn", `[persist] unified gc failed: ${String(err)}`);
+            return null;
+        }
+    }
+
+    unifiedCullMedia(opts?: { cullFolded?: boolean; maxAgeDays?: number; minBytes?: number; now?: number }): { culledLinks: number; contentRowsDeleted: number; bytesFreed: number } | null {
+        if (!this.shadow || this.shadow.stats.disabled) return null;
+        try {
+            return this.shadow.cullMedia(opts);
+        } catch (err) {
+            this.log("warn", `[persist] unified mediaCull failed: ${String(err)}`);
             return null;
         }
     }

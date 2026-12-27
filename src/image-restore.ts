@@ -20,6 +20,7 @@
 import { mkdirSync, readdirSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
+import { isMediaPlaceholder } from "./storage/identity.js";
 import {
     anthropicToCore,
     googleToCore,
@@ -195,10 +196,10 @@ export function messageImageBytes(m: CoreMessage): RestorableImage[] {
         if (out.length > 0) return out;
     }
     // Singular fallback: the shared imageBase64 sidecar (one data-URL image).
-    if (typeof mm.imageBase64 === "string") {
+    if (typeof mm.imageBase64 === "string" && !isMediaPlaceholder(mm.imageBase64)) {
         out.push({ mediaType: typeof mm.imageMediaType === "string" ? mm.imageMediaType : "image/png", b64: mm.imageBase64, bytes: b64Bytes(mm.imageBase64) });
     }
-    return out;
+    return out.filter((img) => !isMediaPlaceholder(img.b64));
 }
 
 /** Extract the core-message array from a protocol toCore() result, tolerating
